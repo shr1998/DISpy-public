@@ -11,6 +11,8 @@ from __future__ import annotations
 import re
 import os
 import datetime as _datetime
+from glob import has_magic
+from pathlib import Path
 from typing import Any
 
 import h5py
@@ -41,6 +43,9 @@ PARAM_KEYWORDS = {
         "sampling_rate",
         "samplingfrequency",
         "sampling_frequency",
+        "waveform_sampling_rate",
+        "data_sampling_rate",
+        "sample_frequency",
         "fs",
     ),
     "dr": (
@@ -50,6 +55,8 @@ PARAM_KEYWORDS = {
         "channel_spacing",
         "receiverinterval",
         "receiver_interval",
+        "spatial_resolution",
+        "channel_interval",
         "dx",
         "dr",
     ),
@@ -83,35 +90,47 @@ def _decode_value(value: Any) -> Any:
     return value
 
 
-def _as_float(value: Any) -> float | None:
-    value = _decode_value(value)
-    try:
-        if isinstance(value, str):
-            match = re.search(r"[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?", value)
-            if not match:
-                return None
-            return float(match.group(0))
-        return float(value)
-    except Exception:
+_QUANTITY = re.compile(
+    r"\s*([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?)\s*([A-Za-z]*)\s*"
+)
+_RATE_UNITS = {"hz": 1, "khz": 1_000, "mhz": 1_000_000}
+_DISTANCE_UNITS = {"m": 1, "cm": 0.01, "mm": 0.001, "km": 1_000}
+# Automatic inference limits for this application, not instrument specifications.
+_RATE_RANGE = (0.001, 100_000)
+_SPACING_RANGE = (0.001, 1_000)
+
+
+def _quantity(value, name_unit, units, default_unit, bounds):
+    if isinstance(value, (bool, np.bool_)):
         return None
+    match = _QUANTITY.fullmatch(str(value))
+    if not match:
+        return None
+    number, value_unit = match.groups()
+    value_unit = value_unit.lower()
+    if name_unit and value_unit and name_unit != value_unit:
+        return None
+    factor = units.get(value_unit or name_unit or default_unit)
+    result = float(number) * factor if factor is not None else None
+    return result if result is not None and bounds[0] <= result <= bounds[1] else None
 
 
-def _as_time(value: Any) -> Any:
-    value = _decode_value(value)
-    if obspy is None:
-        if isinstance(value, str):
-            text = value.strip().replace("Z", "")
-            for fmt in ("%Y-%m-%dT%H:%M:%S.%f", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S.%f",
-                        "%Y-%m-%d %H:%M:%S", "%Y%m%d%H%M%S"):
-                try:
-                    return _datetime.datetime.strptime(text, fmt)
-                except Exception:
-                    pass
-        return value
+def _timestamp(value, _unit):
+    # Bare numeric timestamps do not identify their epoch or unit.
+    if not isinstance(value, str):
+        return None
     try:
-        return obspy.UTCDateTime(value)
-    except Exception:
-        return value
+        try:
+            parsed = _datetime.datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        except ValueError:
+            parsed = _datetime.datetime.strptime(value.strip(), "%Y%m%d%H%M%S")
+        if not 1980 <= parsed.year <= 2100:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=_datetime.timezone.utc)
+        return obspy.UTCDateTime(parsed) if obspy is not None else parsed
+    except (ValueError, OverflowError):
+        return None
 
 
 def scan_h5(file_or_path):
@@ -190,15 +209,112 @@ def find_data_struct(file_or_path, preferred=None):
             h5.close()
 
 
-def _find_attr(attrs, keywords):
-    for full_key, value in attrs.items():
-        key = full_key.lower().replace(" ", "").replace("-", "_")
-        key_compact = key.replace("_", "")
-        for keyword in keywords:
-            keyword = keyword.lower()
-            if keyword in key or keyword.replace("_", "") in key_compact:
-                return value, full_key
-    return None, None
+def resolve_h5_files(data_path, pattern=None):
+    """Resolve a literal HDF5 file, a directory, or a filename pattern."""
+    if not data_path:
+        raise FileNotFoundError("Specify an HDF5 file or data directory.")
+    path = Path(data_path).expanduser()
+    suffixes = {".h5", ".hdf5"}
+    if path.is_file():
+        candidates = [path]
+    elif path.is_dir():
+        candidates = path.glob(pattern or "*")
+    elif has_magic(path.name) and path.parent.is_dir() and not pattern:
+        candidates = path.parent.glob(path.name)
+    else:
+        candidates = []
+    matches = sorted({str(p.resolve()) for p in candidates
+                      if p.is_file() and p.suffix.lower() in suffixes})
+    if not matches:
+        raise FileNotFoundError(f"No HDF5 files matched {str(path)!r} (pattern={pattern!r})")
+    return matches
+
+
+def resolve_h5_config_paths(params, config_path):
+    """Resolve HDF5 inputs relative to the YAML location."""
+    if str(params.get("datatype", "")).lower() not in {"h5", "hdf5"}:
+        return
+    base = Path(config_path).resolve().parent
+    for key in ("data_path", "example_path"):
+        if params.get(key):
+            params[key] = str(base / Path(params[key]).expanduser())
+
+
+def _normalized_name(name):
+    return re.sub(r"[ _-]", "", name.lower())
+
+
+def _resolve_attribute(attrs, data_struct, field, parse, units=()):
+    aliases = {_normalized_name(key) for key in PARAM_KEYWORDS[field]}
+    scope = str(data_struct or "").strip("/")
+    candidates = []
+    for key, value in attrs.items():
+        owner, _, name = key.rpartition("@")
+        owner = owner.strip("/")
+        if owner and scope != owner and not scope.startswith(owner + "/"):
+            continue
+        unit = ""
+        if _normalized_name(name) not in aliases:
+            suffix = re.fullmatch(r"(.*?)(?:\[([A-Za-z]+)\]|\(([A-Za-z]+)\)|[_ ]([A-Za-z]+))", name)
+            if not suffix:
+                continue
+            unit = next(part.lower() for part in suffix.groups()[1:] if part)
+            if _normalized_name(suffix[1]) not in aliases or unit not in units:
+                continue
+        candidates.append((parse(value, unit), key))
+    if not candidates:
+        return None, None, "missing"
+    valid = [(value, key) for value, key in candidates if value is not None]
+    if not valid:
+        return None, None, "invalid"
+    value, key = valid[0]
+    if isinstance(value, (int, float)):
+        same = lambda other: np.isclose(value, other, rtol=1e-6, atol=0)
+    else:
+        same = lambda other: value == other
+    if any(not same(other) for other, _ in valid[1:]):
+        return None, None, "conflicting"
+    key = max((source for _, source in valid), key=lambda source: len(source.rpartition("@")[0]))
+    return value, key, "ignored invalid candidates" if len(valid) != len(candidates) else None
+
+
+def validate_h5_sampling(params, metadata, time_samples):
+    """Validate the configured rate before allocating processing buffers."""
+    try:
+        rate = float(params.get("samplerate", metadata.get("samplerate")))
+    except (TypeError, ValueError):
+        raise ValueError(metadata.get("samplerate_warning", "Specify samplerate in Hz.")) from None
+    if not np.isfinite(rate) or rate <= 0:
+        raise ValueError("samplerate must be a positive finite value in Hz.")
+    observed = metadata.get("samplerate")
+    if observed is not None and not np.isclose(rate, observed, rtol=1e-6, atol=0):
+        raise ValueError(f"Configured samplerate {rate:g} Hz disagrees with HDF5 metadata {observed:g} Hz.")
+    for duration in (params.get("time_len"), metadata.get("time_len")):
+        if duration is None:
+            continue
+        seconds = _quantity(duration, "", {"s": 1}, "s", (1e-9, float("inf")))
+        if seconds is None or not np.isfinite(seconds):
+            raise ValueError("time_len must be a positive finite value in seconds.")
+        if not _matches_sample_count(rate, seconds, time_samples):
+            raise ValueError(
+                f"samplerate {rate:g} Hz and duration {duration} s do not match "
+                f"the {time_samples} waveform samples in the HDF5 file."
+            )
+    return rate
+
+
+def _matches_sample_count(rate, seconds, time_samples):
+    return abs(rate * seconds - time_samples) <= max(1, time_samples * 0.01)
+
+
+def validate_h5_spacing(params, metadata):
+    spacing = _quantity(params.get("dr", metadata.get("dr")), "", {"m": 1}, "m", _SPACING_RANGE)
+    if spacing is None:
+        raise ValueError(metadata.get("dr_warning", "Specify a valid positive channel spacing (dr) in meters."))
+    observed = metadata.get("dr")
+    if observed is not None and not np.isclose(spacing, observed, rtol=1e-6, atol=0):
+        raise ValueError(f"Configured channel spacing {spacing:g} m disagrees with HDF5 metadata {observed:g} m.")
+    return spacing
 
 
 def read_h5_params(file_or_path, data_struct=None):
@@ -211,37 +327,45 @@ def read_h5_params(file_or_path, data_struct=None):
     if data_struct is not None:
         params["data_struct"] = str(data_struct).lstrip("/")
 
-    samplerate, samplerate_key = _find_attr(attrs, PARAM_KEYWORDS["samplerate"])
-    dr, dr_key = _find_attr(attrs, PARAM_KEYWORDS["dr"])
-    starttime, start_key = _find_attr(attrs, PARAM_KEYWORDS["starttime"])
-    endtime, end_key = _find_attr(attrs, PARAM_KEYWORDS["endtime"])
+    def resolve(field, parse, units=()):
+        value, source, issue = _resolve_attribute(attrs, data_struct, field, parse, units)
+        if value is not None:
+            params[field] = value
+            params[f"{field}_source"] = source
+        if issue and (issue != "missing" or field == "samplerate"):
+            detail = {"missing": "No waveform sampling rate found; specify samplerate in Hz.",
+                      "invalid": f"Invalid HDF5 {field} metadata.",
+                      "conflicting": f"Conflicting HDF5 {field} metadata.",
+                      "ignored invalid candidates": f"Ignored invalid HDF5 {field} fields."}
+            params[f"{field}_warning"] = detail[issue]
 
-    samplerate_float = _as_float(samplerate)
-    if samplerate_float and samplerate_float > 0:
-        params["samplerate"] = samplerate_float
-        params["delta"] = 1.0 / samplerate_float
-        params["samplerate_source"] = samplerate_key
-
-    dr_float = _as_float(dr)
-    if dr_float is not None:
-        params["dr"] = dr_float
-        params["dr_source"] = dr_key
-
-    if starttime is not None:
-        params["starttime"] = _as_time(starttime)
-        params["starttime_source"] = start_key
-    if endtime is not None:
-        params["endtime"] = _as_time(endtime)
-        params["endtime_source"] = end_key
-
+    resolve("starttime", _timestamp)
+    resolve("endtime", _timestamp)
     if "starttime" in params and "endtime" in params:
         try:
             time_len = params["endtime"] - params["starttime"]
             if hasattr(time_len, "total_seconds"):
                 time_len = time_len.total_seconds()
-            params["time_len"] = time_len
+            if time_len > 0 and np.isfinite(time_len):
+                params["time_len"] = time_len
+            else:
+                params["time_len_warning"] = "HDF5 endtime must follow starttime."
         except Exception:
             pass
+
+    shape = datasets.get(params.get("data_struct"), {}).get("shape", ())
+
+    def parse_rate(value, unit):
+        rate = _quantity(value, unit, _RATE_UNITS, "hz", _RATE_RANGE)
+        if rate is not None and len(shape) == 2 and "time_len" in params:
+            if not _matches_sample_count(rate, params["time_len"], shape[0]):
+                return None
+        return rate
+
+    resolve("samplerate", parse_rate, _RATE_UNITS)
+    resolve("dr", lambda v, u: _quantity(v, u, _DISTANCE_UNITS, "m", _SPACING_RANGE), _DISTANCE_UNITS)
+    if "samplerate" in params:
+        params["delta"] = 1.0 / params["samplerate"]
 
     return params
 

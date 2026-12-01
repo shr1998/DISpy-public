@@ -36,15 +36,13 @@ DISpy.spec                  PyInstaller build spec
 
 ## Installation
 
-Python 3.10 is recommended. A CUDA-capable environment is recommended for GPU workflows. The GPU smoke tests for v1.0.0 used CuPy 13.4.1 with CUDA 12.8 and PyTorch 2.7.1+cu128.
+Use the [tested Windows x64 / Python 3.10 installation](docs/setup/windows-gpu-py310.md)
+for NVIDIA GPUs with the CUDA 12.8 toolkit. The root `requirements.txt` is
+legacy; do not install it in the new environment.
 
-```bash
-conda create -n dispy python=3.10
-conda activate dispy
-pip install -r requirements.txt
-```
-
-If you use a different CUDA version, adjust the CuPy / PyTorch packages in `requirements.txt` accordingly.
+The Windows CI job checks installation and regressions on a hosted VM without
+an NVIDIA GPU. Use the field-data check in the installation guide on a
+separate GPU-equipped computer to verify the actual processing chain.
 
 ## Run
 

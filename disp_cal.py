@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 # @Time : 2024/4/17 10:58
+# @Author : haoran song
 # @Site : 
 # @File : disp_cal.py
 # @Software: PyCharm
@@ -11,7 +12,7 @@ from scipy import fft
 import matplotlib.pyplot as plt
 from scipy.fft import fftfreq, rfftfreq
 from scipy.signal import butter, filtfilt
-from scipy.special import j0
+from scipy.special import hankel1, j0
 # import ccfj
 
 
@@ -192,12 +193,19 @@ def cal(params, cc_t, callback_func, callback_plotdata, callback_str1):
     blockspergrid_y = int(np.ceil(lf / threadperblock[1]))
     blockspergrid = (blockspergrid_x, blockspergrid_y)
     for i in range(0, end_sta-start_sta):
+        source_index = i + start_sta
         callback_str1('Calculating disp')
-        callback_func(i+start_sta)
+        callback_func(source_index)
         seisdata_full = np.zeros((cc.shape[1], cc.shape[-1]))
         for i_sta in range(cc.shape[1]):
-            seisdata_full[i_sta, :] = cc_t[i, i_sta, :]
-            # seisdata_full[i_sta] /= seisdata_full[i_sta].max()
+            # Preserve the preprocessing used for the article results: the
+            # first c_range traces are normalized independently before the
+            # phase-shift stack.  Using traces 1..c_range and retaining their
+            # raw amplitudes noticeably smears the dispersion ridges.
+            seisdata_full[i_sta, :] = cc_t[source_index, i_sta, :]
+            trace_max = np.max(seisdata_full[i_sta])
+            if abs(trace_max) > np.finfo(float).eps:
+                seisdata_full[i_sta] /= trace_max
         # # seisdata_full[i_sta, int(time_len * sampling) - 4:int(time_len * sampling) + 4] = 0
         #     if len(params['cutpoint']) > 1:
         #         seisdata_full[i_sta,
@@ -207,7 +215,8 @@ def cal(params, cc_t, callback_func, callback_plotdata, callback_str1):
         seisdata_full_t = seisdata_full[:,
                         int(len_t) - int(params['time_range'] / params['dt']):int(len_t) + int(
                             params['time_range'] / params['dt'])]
-        # seisdata_full_t[:, int(params['time_range'] / params['dt']) - 15:int(params['time_range'] / params['dt']) + 15] = 0
+        center = int(params['time_range'] / params['dt'])
+        seisdata_full_t[:, max(0, center - 15):center + 15] = 0
             # causal
         if params['Part'] == 'causal':
             seisdata = seisdata_full_t[:, int(params['time_range'] / params['dt']):]
@@ -236,7 +245,12 @@ def cal(params, cc_t, callback_func, callback_plotdata, callback_str1):
         for j in range(nx):
             rec_fft[j, :] = fft.fft(n_cc[j, :], nt, 0)
         rec_fft_amp = abs(rec_fft)
-        rec_fft_n = rec_fft / rec_fft_amp
+        rec_fft_n = np.divide(
+            rec_fft,
+            rec_fft_amp,
+            out=np.zeros_like(rec_fft),
+            where=rec_fft_amp > np.finfo(float).eps,
+        )
         rec_fft_n = cuda.to_device(rec_fft_n)
         E = cuda.to_device(np.zeros((lv, lf), dtype=complex))
         x = cuda.to_device(np.zeros((lv, lf), dtype=int))
@@ -260,6 +274,90 @@ def cal(params, cc_t, callback_func, callback_plotdata, callback_str1):
         # plt.show()
 
     callback_plotdata([np.array(E_all), extent])
+
+
+def MFJ_cal(params, cc_t, callback_func, callback_plotdata, callback_str1):
+    # cc = cc.get()
+    cc_t = _ensure_cc_cube(cc_t)
+    cc = cc_t[:, 1:, :]
+    start_sta = int(np.ceil(params['range'][0]/params['step']))
+    end_sta = int(np.floor(params['range'][1]/params['step']))
+    fmax = int(params['fmax'])
+    vmax = params['vmax']
+    vmin = params['vmin']
+    dv = params['dv']
+    dt = params['dt']
+    len_t = int((params['cc_len'] / dt) / 2)
+    r_scale = [tra * params['dr'] for tra in range(1, cc_t.shape[-2])]
+    c_scale = np.linspace(vmin, vmax, int((vmax - vmin) / dv) + 1)
+    t_scalef = [i * dt for i in list(range(-int(params['time_range'] / dt), int(params['time_range'] / dt)))]
+    nc = len(c_scale)
+    f_min, df = 1 / (cc.shape[-1] * dt), 1 / (params['time_range'])
+    f = np.fft.rfftfreq(int(1 / dt * params['time_range']), dt)
+    nf = int(fmax / df)
+    f_scale = f[1:nf + 1]
+    extent = [f_scale[0], f_scale[-1], vmin, vmax]
+    H_0 = np.zeros((nf, nc, cc.shape[1] - 1), dtype=complex)
+    H_2 = np.zeros((nf, nc, cc.shape[1] - 1), dtype=complex)
+    H_0, H_2 = hankel1_cal(f_scale, r_scale, c_scale)
+    I_wc_all = []
+    for i in range(0, end_sta-start_sta):
+        callback_str1('Calculating disp')
+        callback_func(i+start_sta)
+        seisdata_full = np.zeros((cc.shape[1], cc.shape[-1]))
+        for i_sta in range(cc.shape[1]):
+            seisdata_full[i_sta, :] = cc_t[i, i_sta, :]
+            # seisdata_full[i_sta] /= seisdata_full[i_sta].max()
+        # # seisdata_full[i_sta, int(time_len * sampling) - 4:int(time_len * sampling) + 4] = 0
+        #     if len(params['cutpoint']) > 1:
+        #         seisdata_full[i_sta,
+        #         min(int((len_t + (params['cutpoint'][1][i_sta]) / dt)), seisdata_full.shape[-1]):] = 0
+        #         seisdata_full[i_sta,
+        #         :max(int((len_t + (params['cutpoint'][0][i_sta]) / dt)), 0)] = 0
+        seisdata_full_t = seisdata_full[:,
+                        int(len_t) - int(params['time_range'] / params['dt']):int(len_t) + int(
+                            params['time_range'] / params['dt'])]
+        # seisdata_full_t[:,
+        # int(params['time_range'] / params['dt']) - 10:int(params['time_range'] / params['dt']) + 10] = 0
+        # # ########################################################################################
+        # # average
+        # p = st[0].data[int(npts / 2):int(npts / 2 + time_len * sampling)]
+        # n = st[0].data[int(npts / 2 - time_len * sampling):int(npts / 2)]
+        # n = n[::-1]
+        # seisdata[i_sta, :] = (p + n) / 2
+        # high_pass_filter = np.array([-1, 1])
+        # seisdata_full_t = seisdata_full.copy()
+        # for i in range(int(time_len * sampling)-smooth_n+1, int(time_len * sampling)+smooth_n+1):
+        #     # seisdata_full[:,i] = np.convolve(seisdata_full[:,i], high_pass_filter, mode='same')
+        #     for j in range(int(ntrace/2)):
+        #         temp = seisdata_full_t[int(-ntrace/2):, i]
+        #         temp[int(ntrace/4)] = seisdata_full_t[j, i]
+        #         temp = np.convolve(temp, high_pass_filter, mode='same')
+        #         seisdata_full[j, i] = temp[int(ntrace/4)]
+        #     for j in range(int(ntrace/2), ntrace):
+        #         temp = seisdata_full_t[:int(ntrace/2), i]
+        #         temp[int(ntrace/4)] = seisdata_full_t[j, i]
+        #         temp = np.convolve(temp, high_pass_filter, mode='same')
+        #         seisdata_full[j, i] = temp[int(ntrace/4)]
+        # seisdata_full[i_sta] = lowpass_filter(seisdata_full[i_sta], 1, 50, order=2)
+        # seisdata_full = fk_filter(seisdata_full, params['dt'], 2 * np.mean(r_scale) / len(r_scale), w=5, show=False, freq_window=1)
+            # causal
+        if params['Part'] == 'causal':
+            seisdata = seisdata_full_t[:, int(params['time_range'] / params['dt']):]
+        # print(i_sta)
+        # seisdata[i_sta, :8] = 0
+        # seisdata[i_sta, i_sta*4:] = 0
+        if params['Part'] == 'noncausal':
+            seisdata = seisdata_full_t[:, :int(params['time_range'] / params['dt'])]
+            seisdata = seisdata[:, ::-1]
+        # seisdata[i_sta, :32] = 0
+        seisdata = np.ascontiguousarray(seisdata)
+        seisdata_fj = seisdata
+        I_wc = MFJ_cuda.MFJ(seisdata_fj, f_scale, c_scale, r_scale, dt, H_0, H_2)
+        I_wc_all.append(I_wc.T)
+
+    callback_plotdata([np.array(I_wc_all), extent])
+        # return img_sum, extent, I_wc_all
 
 
 # def cc_fj(params,cc_t, callback_func, callback_plotdata, callback_str1):
@@ -375,6 +473,35 @@ def _frequency_spectra(gathers, use_frequency):
 def _normalize_frequency_columns(image):
     scale = np.max(np.abs(image), axis=0, keepdims=True)
     return np.divide(image, scale, out=np.zeros_like(image), where=scale > 0)
+
+
+def MFJ_cal(params, cc_t, callback_func, callback_plotdata, callback_str1):
+    """Modified F-J transform without multiprocessing or CUDA write races."""
+    (gathers, use_frequency, frequencies, velocities, offsets,
+     progress_start) = _dispersion_input(params, cc_t)
+    spectra = _frequency_spectra(gathers, use_frequency)
+    radial_weights = offsets * np.gradient(offsets)
+    result = np.empty((len(gathers), velocities.size, frequencies.size), dtype=np.float64)
+
+    callback_str1('Calculating MFJ dispersion')
+    for frequency_index, frequency in enumerate(frequencies):
+        argument = (2.0 * np.pi * frequency * offsets[None, :] /
+                    velocities[:, None])
+        kernel = (hankel1(2, argument) - hankel1(0, argument)) * radial_weights
+        values = -np.real(np.einsum(
+            'vr,sr->sv', kernel, spectra[:, :, frequency_index], optimize=True
+        ))
+        values[values < 0] = 0
+        result[:, :, frequency_index] = values
+        callback_func(progress_start + int(
+            (frequency_index + 1) * len(gathers) / frequencies.size
+        ))
+
+    for source_index in range(result.shape[0]):
+        result[source_index] = _normalize_frequency_columns(result[source_index])
+    extent = [float(frequencies[0]), float(frequencies[-1]),
+              float(velocities[0]), float(velocities[-1])]
+    callback_plotdata([result, extent])
 
 
 def cc_fj(params, cc_t, callback_func, callback_plotdata, callback_str1):
