@@ -3,7 +3,7 @@ name: Windows clean install
 on:
   pull_request:
   push:
-    branches: [main, 'codex/srl-reproducibility']
+    branches: [main, srl-reproducibility]
   workflow_dispatch:
 
 permissions:
