@@ -44,6 +44,9 @@ class DispersionMethodTests(unittest.TestCase):
         self.assertGreater(image.shape[2], 1)
         self.assertEqual(extent[2:], [150.0, 500.0])
 
+    def test_mfj(self):
+        self._run(disp_cal.MFJ_cal)
+
     def test_cc_fj(self):
         self._run(disp_cal.cc_fj)
 

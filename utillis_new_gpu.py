@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 # @Time : 2024/11/26 13:30
+# @Author : Songhr & Suntw @ USTC
 # @Site :
 # @File : utillis_new.py
 # @Software: PyCharm
@@ -11,8 +12,18 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import gc
 import datetime
 
+import psutil
 import torch
-from cupy.fft import rfftfreq, rfft
+try:
+    import cupy as cp
+    from cupy.fft import rfftfreq, rfft
+    import cupyx.scipy.ndimage as nd
+    HAS_CUPY = True
+except Exception:
+    cp = None
+    nd = None
+    HAS_CUPY = False
+    from numpy.fft import rfftfreq, rfft
 from matplotlib import pyplot as plt
 try:
     from nptdms import TdmsFile
@@ -32,12 +43,19 @@ except ImportError:
 from scipy import signal
 from scipy.fftpack import next_fast_len
 import glob
-import cupyx.scipy.ndimage as nd
 import obspy
 from tqdm import tqdm
 from scipy.signal import convolve2d, windows
-import pynvml
-import cupy as cp
+try:
+    from stw_cc.tdms_reader import TdmsReader
+except ImportError:
+    TdmsReader = None
+try:
+    import pynvml
+    HAS_PYNVML = True
+except Exception:
+    pynvml = None
+    HAS_PYNVML = False
 from dataclasses import dataclass
 from h5_auto import (
     find_data_struct, read_data_compat, resolve_h5_files, validate_h5_sampling, validate_h5_spacing,
@@ -354,11 +372,51 @@ def allstd_global(data_all):
     return std_devs
 
 
+def _cuda_is_available():
+    """Return True only when CuPy is installed and a usable CUDA device exists."""
+    if not HAS_CUPY or cp is None:
+        return False
+    try:
+        return int(cp.cuda.runtime.getDeviceCount()) > 0
+    except Exception:
+        return False
+
+
+def _cuda_major_version():
+    if not _cuda_is_available():
+        return 0
+    try:
+        props = cp.cuda.runtime.getDeviceProperties(cp.cuda.Device().id)
+        return int(props.get('major', 0))
+    except Exception:
+        return 0
+
+
+def _free_gpu_pool():
+    if _cuda_is_available():
+        try:
+            cp.get_default_memory_pool().free_all_blocks()
+        except Exception:
+            pass
+
+
 def get_memory():
-    pynvml.nvmlInit()
-    handle = pynvml.nvmlDeviceGetHandleByIndex(0)  # 0表示显卡标号
-    meminfo = pynvml.nvmlDeviceGetMemoryInfo(handle)
-    return meminfo.free / (1024 ** 2)
+    """Return available GPU VRAM in MiB, or available system RAM in CPU-only mode."""
+    if HAS_PYNVML and pynvml is not None:
+        try:
+            pynvml.nvmlInit()
+            handle = pynvml.nvmlDeviceGetHandleByIndex(0)  # 0表示显卡标号
+            meminfo = pynvml.nvmlDeviceGetMemoryInfo(handle)
+            return meminfo.free / (1024 ** 2)
+        except Exception:
+            pass
+    if _cuda_is_available():
+        try:
+            free_mem, _ = cp.cuda.runtime.memGetInfo()
+            return free_mem / (1024 ** 2)
+        except Exception:
+            pass
+    return psutil.virtual_memory().available / (1024 ** 2)
 
 
 def read_data(cur_file, data_struct=None, para=False, data_temp=True):
@@ -372,6 +430,13 @@ def read_data_tdms(fc_para, source):
     buffer = []
     trace_stdS = []
     starttime_buffer = False
+    decimate = np.array([2, 5])
+    decimate_all = np.cumprod(decimate)[-1]
+    datas = glob.glob(os.path.join(fc_para['data_path'], '*tdms'))
+    datas.sort()
+    tdms = TdmsReader(datas[0])
+    props = tdms.get_properties()
+    props['SamplingFrequency[Hz]'] /= decimate_all
     header = source['HEADER']
     data_all = source['data']
     station_num = data_all.shape[0]
@@ -667,7 +732,12 @@ def cut_cal_data(params, callback_func, callback_plotdata, callback_str, callbac
             if key.endswith('_warning'):
                 callback_str(value)
     elif params['files_jug'] == 'mul':  # 文件夹数目判断
-        file = glob.glob(params['data_path'] + params['shape'])  # 遍历文件
+        base_path = params['data_path']
+        shape_pat = params.get('shape') or '*'
+        if os.path.isdir(base_path):
+            file = glob.glob(os.path.join(base_path, shape_pat))
+        else:
+            file = glob.glob(f"{base_path}{shape_pat}")
         file.sort()
     else:
         file = glob.glob(params['data_path'])  # 遍历文件
@@ -976,7 +1046,7 @@ def cut_cal_data(params, callback_func, callback_plotdata, callback_str, callbac
             if data_all.shape[1] < params['samplerate'] * time_len:
                 print("ERROR! Data array is short than theoretical values!")
                 gc.collect()
-                cp.get_default_memory_pool().free_all_blocks()
+                _free_gpu_pool()
                 idx += 1
                 continue
             step_samples = int(step * sps)
@@ -995,7 +1065,7 @@ def cut_cal_data(params, callback_func, callback_plotdata, callback_str, callbac
                 data_all = []
                 temp_size = 0
                 gc.collect()
-                cp.get_default_memory_pool().free_all_blocks()
+                _free_gpu_pool()
                 idx += 1
                 continue
             all_stdS = allstd_global(data_all)
@@ -1024,8 +1094,7 @@ def cut_cal_data(params, callback_func, callback_plotdata, callback_str, callbac
         e2 = time.time()
         print('cc_lost:{%f}' % (e2 - e1))
         # print(corr_all_t)
-        device_props = cp.cuda.runtime.getDeviceProperties(cp.cuda.Device().id)
-        numpy_backend = int(device_props['major']) >= 12
+        numpy_backend = (not _cuda_is_available()) or (_cuda_major_version() >= 12)
         if corr_all_t[0].shape[-1] != params['samplerate_in_use'] * params['cc_len']:
             corr_array = np.asarray(corr_all_t) if numpy_backend else cp.asnumpy(cp.array(corr_all_t))
             corr_all_t = signal.decimate(
@@ -1055,6 +1124,7 @@ def cut_cal_data(params, callback_func, callback_plotdata, callback_str, callbac
 
         # if (il) % 1 == 0:
         #     data_temp2save = np.array(cp.array(corr_all_t).squeeze().get())
+        #     write_single_h5(f'/cluster/datapool2/songhr/UI_FIG/com_hzdd/cc_ui_cc_410{il}.h5', data_temp2save, params)
         #     print(il)
         if il == 0 and idx == 0:
             if numpy_backend:
@@ -1105,6 +1175,7 @@ def cut_cal_data(params, callback_func, callback_plotdata, callback_str, callbac
         os.makedirs(ncf_dir, exist_ok=True)
         write_single_h5(os.path.join(ncf_dir, 'cc2.h5'), data_temp2save, params=params)
         res_write(data_temp2save, params)
+        # # write_single_h5(f'/cluster/datapool2/songhr/cc/cc_0604.h5', data_temp2save, params=params)
         # if (il) % 6 == 0:
         #     data_temp2save = np.array(corr_all_stack.squeeze().get())
         #     write_single_h5(params['outputdir'] + '/NCF' + f'cc{il}.h5', data_temp2save)
@@ -1121,9 +1192,11 @@ def cut_cal_data(params, callback_func, callback_plotdata, callback_str, callbac
         #         write_single_h5(params['outputdir'] + '/' + f'cc_1.h5', data_temp2save, params)
         #         res_write(data_temp2save, params)
         gc.collect()
-        cp.get_default_memory_pool().free_all_blocks()
+        _free_gpu_pool()
         idx += 1
     callback_func(100)
+    if (not _cuda_is_available()) or (_cuda_major_version() >= 12) or isinstance(corr_all_stack, np.ndarray):
+        return np.squeeze(corr_all_stack, axis=-2)
     return cp.squeeze(corr_all_stack, axis=-2)
 
 
@@ -1139,9 +1212,7 @@ def calculate_chunk_size(data_shape, dtype_size=4, safety_margin=0.2):
     返回:
         max_chunk_size: 最大可分块数量
     """
-    # 获取GPU显存信息
-    mem_info = cp.cuda.runtime.memGetInfo()
-    free_mem = mem_info[0]  # 空闲显存（字节）
+    free_mem = get_memory() * (1024 ** 2)
 
     # 计算单个数据元素的内存占用
     element_size = dtype_size
@@ -1302,8 +1373,7 @@ def corrs_cor(
         progress_start=35.0,
         progress_end=95.0,
 ):
-    device_props = cp.cuda.runtime.getDeviceProperties(cp.cuda.Device().id)
-    if int(device_props['major']) >= 12:
+    if (not _cuda_is_available()) or (_cuda_major_version() >= 12):
         return _corrs_cor_numpy(
             data_all, cal_params, sou_ind, callback_func,
             progress_start, progress_end,
@@ -1394,6 +1464,7 @@ def corrs_cor(
                     ##cc_save
                     # if not hasattr(corrs_cor, "has_run"):
                     #     corr_temp_s = np.array(cp.array(corr_temp).get())
+                    #     write_single_h5(f'/cluster/datapool2/songhr/alltimeccfiles_pws/cc_all.h5', corr_temp_s,
                     #                     cal_params
                     #                     )
                     #     corrs_cor.has_run = True  # 设置标志位
@@ -1415,6 +1486,7 @@ def corrs_cor(
                     # corr_temp = correlation_matrix[..., cp.newaxis]*corr_temp
                     # if i == 800:
                     #     data_temp2save = np.array(cp.array(corr_temp[:, :, ::10]).get())
+                    #     write_single_h5(f'/cluster/datapool2/songhr/stack_slc/cc_800_{temp_s}.h5', data_temp2save)
                     # result = pws_time_domain_new(corr_temp)
                     # result = linear_stack_gpu(corr_temp)
                     results.append(corr_temp)
@@ -2227,8 +2299,7 @@ def res_write(corr_all_stack, params):
     # for sta in range(len(corr_all_stack)):
     def sac_write(sta):
         outpath = params['outputdir'] + '/NCF2/S' + str(sta * params['step']).zfill(4) + '/'
-        if not os.path.exists(outpath):
-            os.mkdir(outpath)
+        os.makedirs(outpath, exist_ok=True)
         if params['whole_array']:
             for tra in range(len(corr_all_stack[0])):
                 if tra == sta * params['step']:
@@ -2441,14 +2512,15 @@ def _beamforming_analysis_torch(data, x, y, fs, win_len, n_windows,
                                 azimuth_step, slowness_min,
                                 slowness_max, slowness_points):
     """Torch CUDA backend used when CuPy cannot JIT kernels for the GPU."""
-    if isinstance(data, cp.ndarray):
-        data = cp.asnumpy(data)
-    if isinstance(x, cp.ndarray):
-        x = cp.asnumpy(x)
-    if isinstance(y, cp.ndarray):
-        y = cp.asnumpy(y)
+    if HAS_CUPY and cp is not None:
+        if isinstance(data, cp.ndarray):
+            data = cp.asnumpy(data)
+        if isinstance(x, cp.ndarray):
+            x = cp.asnumpy(x)
+        if isinstance(y, cp.ndarray):
+            y = cp.asnumpy(y)
 
-    device = torch.device('cuda')
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     data_gpu = torch.as_tensor(np.asarray(data), dtype=torch.float32, device=device)
     x_gpu = torch.as_tensor(np.asarray(x), dtype=torch.float32, device=device)
     y_gpu = torch.as_tensor(np.asarray(y), dtype=torch.float32, device=device)
@@ -2530,8 +2602,10 @@ def beamforming_analysis_gpu(data, x, y, fs,
       detected_azimuths: 列表，每个时窗检测到的方位角（度）
     """
 
-    device_props = cp.cuda.runtime.getDeviceProperties(cp.cuda.Device().id)
-    if int(device_props['major']) >= 12:
+    # CuPy 12.x can stall while compiling elementwise kernels for NVIDIA
+    # compute capability 12.x. Torch supports the same GPU and keeps the
+    # numerical method and return contract unchanged.
+    if (not _cuda_is_available()) or (_cuda_major_version() >= 12):
         return _beamforming_analysis_torch(
             data, x, y, fs, win_len, n_windows, azimuth_step,
             slowness_min, slowness_max, slowness_points,
@@ -2547,7 +2621,11 @@ def beamforming_analysis_gpu(data, x, y, fs,
     # 参数数组（CuPy）
     azimuths_cpu = np.arange(0, 360, azimuth_step)  # small, keep CPU for titles etc.
     azimuths = cp.asarray(azimuths_cpu.astype(np.float32))  # shape (n_az,)
-    az_rad = cp.deg2rad(azimuths)  # (n_az,)
+
+    # Precompute the small steering geometry on the CPU.  On some recent
+    # Windows/CUDA combinations CuPy's first deg2rad ufunc compilation can
+    # stall indefinitely, while transferring this tiny matrix is negligible.
+    az_rad_cpu = np.deg2rad(azimuths_cpu).astype(np.float32)
 
     slownesses_cpu = np.linspace(slowness_min, slowness_max, slowness_points).astype(np.float32)
     slownesses = cp.asarray(slownesses_cpu)  # (n_slow,)
@@ -2557,7 +2635,11 @@ def beamforming_analysis_gpu(data, x, y, fs,
 
     # 预计算站点在每个方位的投影： proj[sta, az] = x[sta]*cos(az) + y[sta]*sin(az)
     # 维度： (n_stations, n_az)
-    proj = x_gpu[:, None] * cp.cos(az_rad)[None, :] + y_gpu[:, None] * cp.sin(az_rad)[None, :]
+    proj_cpu = (
+        np.asarray(x, dtype=np.float32)[:, None] * np.cos(az_rad_cpu)[None, :]
+        + np.asarray(y, dtype=np.float32)[:, None] * np.sin(az_rad_cpu)[None, :]
+    )
+    proj = cp.asarray(proj_cpu)
 
     # 时间窗起点（在 CPU 上）
     if n_windows <= 1:
@@ -2645,7 +2727,8 @@ def plot_beamforming_results(all_beam_power, slownesses, azimuths, det_slow_idx,
     fig, axes = plt.subplots(nrows, ncols, figsize=(4 * ncols, 4 * nrows), subplot_kw={'projection': 'polar'})
     axes = np.array(axes).reshape(-1)
 
-    az_rad = np.deg2rad(azimuths)  # radian vector for contourf
+    azimuths_closed = np.concatenate((np.asarray(azimuths), [360.0]))
+    az_rad = np.deg2rad(azimuths_closed)
 
     for i in range(nplot):
         ax = axes[i]
@@ -2654,6 +2737,7 @@ def plot_beamforming_results(all_beam_power, slownesses, azimuths, det_slow_idx,
         power = np.asarray(power)
         if power.ndim != 2:
             raise ValueError(f"power must be 2D array, got shape {power.shape}")
+        power = np.concatenate((power, power[:, :1]), axis=1)
 
         # convert to dB for plotting
         power_db = 10 * np.log10(power / np.max(power))
@@ -2679,13 +2763,7 @@ def plot_beamforming_results(all_beam_power, slownesses, azimuths, det_slow_idx,
     fig.colorbar(cs, ax=axes[:nplot].tolist(), orientation='vertical', fraction=0.03)
     fig.tight_layout()
     if save:
-        if isinstance(save, (str, os.PathLike)):
-            save_path = os.fspath(save)
-        else:
-            save_path = os.path.join("output", "beamforming.png")
-        save_dir = os.path.dirname(os.path.abspath(save_path))
-        os.makedirs(save_dir, exist_ok=True)
-        plt.savefig(save_path, dpi=300)
+        plt.savefig(f'/cluster/datapool2/songhr/disp/dosp/{save}.png', dpi=300)
     else:
         plt.show()
 

@@ -1,0 +1,21 @@
+# Clean Python 3.10+ base dependencies for DISpy (CPU-only and GUI execution).
+# Compatible NumPy (<2.0) across pandas, numba, scipy, obspy, and optional CuPy/PyTorch.
+# For CUDA 12.x GPU acceleration, also install requirements-gpu-cu12.txt and PyTorch cu12x.
+numpy>=1.24.0,<2.0
+scipy>=1.11.0
+pandas>=2.0.0
+numba>=0.59.0
+h5py>=3.10.0
+matplotlib>=3.5.3,<3.11
+obspy>=1.4.0
+PyQt5>=5.15.9
+PyYAML>=6.0
+ruamel.yaml>=0.18.0
+nptdms>=1.10.0
+disba>=0.4.0
+Pillow>=10.0.0
+tqdm>=4.66.0
+psutil>=5.9.0
+opencv-python>=4.8.0,<4.12
+cryptography>=42.0.0
+joblib>=1.3.0
