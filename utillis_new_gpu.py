@@ -39,7 +39,9 @@ from scipy.signal import convolve2d, windows
 import pynvml
 import cupy as cp
 from dataclasses import dataclass
-from h5_auto import find_data_struct, read_data_compat
+from h5_auto import (
+    find_data_struct, read_data_compat, resolve_h5_files, validate_h5_sampling, validate_h5_spacing,
+)
 
 
 @dataclass
@@ -646,7 +648,25 @@ def cut_cal_data(params, callback_func, callback_plotdata, callback_str, callbac
     Returns:
 
     """
-    if params['files_jug'] == 'mul':  # 文件夹数目判断
+    is_h5 = str(params['datatype']).lower() in ('h5', 'hdf5')
+    if is_h5:
+        file_list = resolve_h5_files(params['data_path'], params.get('shape') if params['files_jug'] == 'mul' else None)
+        with h5py.File(file_list[0], 'r') as f:
+            data_struct = finddatastruct(f)
+            if not data_struct or f[data_struct].ndim != 2:
+                raise ValueError(f"No two-dimensional waveform dataset found in {file_list[0]}")
+            time_samples, available_channels = f[data_struct].shape
+            params_temp = read_data(f, data_struct, para=True, data_temp=False)
+        params['samplerate'] = validate_h5_sampling(params, params_temp, time_samples)
+        params['dr'] = validate_h5_spacing(params, params_temp)
+        params['time_len'] = float(params.get('time_len', params_temp.get('time_len', 0)))
+        if not np.isfinite(params['time_len']) or params['time_len'] <= 0:
+            raise ValueError("Specify the HDF5 file duration (time_len) in seconds.")
+        h5_input = {key: params[key] for key in ('samplerate', 'dr', 'time_len')}
+        for key, value in params_temp.items():
+            if key.endswith('_warning'):
+                callback_str(value)
+    elif params['files_jug'] == 'mul':  # 文件夹数目判断
         file = glob.glob(params['data_path'] + params['shape'])  # 遍历文件
         file.sort()
     else:
@@ -654,9 +674,21 @@ def cut_cal_data(params, callback_func, callback_plotdata, callback_str, callbac
         file.sort()
     tt_temp = False
     bt = time.time()
-    val = params['samplerate_in_use']
+    val = params.get('samplerate_in_use')
     # params['samplerate'] = 200
-    if (
+    if is_h5:
+        try:
+            working_rate = params['samplerate'] if val is None or val == "" else float(val)
+            if isinstance(val, bool) or not np.isfinite(working_rate) or working_rate <= 0:
+                raise ValueError
+        except (TypeError, ValueError):
+            raise ValueError("samplerate_in_use must be a positive finite value in Hz.") from None
+        ratio = params['samplerate'] / working_rate
+        if not np.isfinite(ratio) or ratio < 1 or not np.isclose(ratio, round(ratio), rtol=0, atol=1e-8):
+            raise ValueError("samplerate must be an integer multiple of samplerate_in_use.")
+        decimation_h5 = round(ratio)
+        params['samplerate_in_use'] = working_rate
+    elif (
             isinstance(val, (int, float))  # 是数字
             and not isinstance(val, bool)  # 不允许 bool
             and val != params['samplerate']  # 数值不同才触发
@@ -667,7 +699,7 @@ def cut_cal_data(params, callback_func, callback_plotdata, callback_str, callbac
         if de_factor == 1:
             pass
         if not det.is_integer():
-            raise 'samplerate must be an integer multiple of samplerate_in_use !'
+            raise ValueError('samplerate must be an integer multiple of samplerate_in_use.')
         b, a = signal.butter(4, [0.001, de_factor / 2], 'band')
         tt_temp = True
     elif not params['samplerate_in_use'] or isinstance(params['samplerate_in_use'], str):
@@ -681,26 +713,10 @@ def cut_cal_data(params, callback_func, callback_plotdata, callback_str, callbac
     free_size = get_memory()  # 显存空闲（Mb）
     if params['meta_flag']:
         x, y = load_and_project(params['meta_file'])
-    if params['datatype'] == 'h5' or params['datatype'] == 'H5':
-        if params['files_jug'] == 'mul':
-            file_list = get_file_list(file)
-        else:
-            file_list = sorted(glob.glob(f"{file[0]}*h5"))
-
-        file_list.sort()
-        if not file_list:
-            raise FileNotFoundError(
-                f"No HDF5 files matched data_path={params.get('data_path')!r}, "
-                f"shape={params.get('shape')!r}"
-            )
-        f = h5py.File(file_list[0], 'r')
-        data_struct = 'Acquisition/Raw[0]/RawData'
-        data_struct = finddatastruct(f)
-        data_size, params_temp = read_data(file_list[0], data_struct, para=True, data_temp=True)
+    if is_h5:
         read_channel_range = params.get('read_channel_range')
         if read_channel_range is not None:
             read_b_ch, read_e_ch = map(int, read_channel_range)
-            available_channels = int(f[data_struct].shape[1])
             if not (0 <= read_b_ch < read_e_ch <= available_channels):
                 raise ValueError(
                     f"read_channel_range must be within [0, {available_channels}], "
@@ -709,17 +725,43 @@ def cut_cal_data(params, callback_func, callback_plotdata, callback_str, callbac
             num_sta = read_e_ch - read_b_ch
         else:
             read_b_ch, read_e_ch = None, None
-            num_sta = len(data_size)
-        f.close()
-        callback_str3(params_temp['starttime'])
+            num_sta = available_channels
+        if params_temp.get('starttime') is not None:
+            callback_str3(params_temp['starttime'])
     elif params['datatype'] == 'tdms' or params['datatype'] == 'TDMS':
-        file_t = [file[1]]
+        if TdmsFile is None:
+            raise RuntimeError(
+                "TDMS support requires the optional 'nptdms' package. "
+                "Install it before processing TDMS files."
+            )
         if params['files_jug'] == 'mul':
-            file_list = get_file_list_tdms(file_t)
+            file_list = sorted(file)
         else:
-            file_list = sorted(glob.glob(f"{file_t}/*tdms"))
+            data_path = params['data_path']
+            if os.path.isdir(data_path):
+                file_list = sorted(glob.glob(os.path.join(data_path, "*.tdms")))
+            else:
+                file_list = sorted(glob.glob(data_path))
+        if not file_list:
+            raise FileNotFoundError(
+                f"No TDMS files matched data_path={params.get('data_path')!r}, "
+                f"shape={params.get('shape')!r}"
+            )
+        tdms_meta = TdmsFile.read_metadata(file_list[0])
+        valid_groups = [g for g in tdms_meta.groups() if len(g.channels()) > 0]
+        if not valid_groups:
+            raise RuntimeError("No TDMS group containing data was found")
+        num_sta = len(valid_groups[0].channels())
+        gps_start = tdms_meta.properties.get('GPSTimeStamp')
+        if gps_start is None:
+            gps_start = params.get('starttime')
+        if gps_start in (None, ''):
+            raise ValueError("TDMS metadata does not contain GPSTimeStamp and no starttime was configured")
+        # run_cc.progress_str3 is a strongly typed PyQt signal whose payload
+        # must be an ObsPy UTCDateTime.  nptdms exposes this property as
+        # numpy.datetime64, so emitting str(gps_start) raises TypeError.
+        callback_str3(obspy.UTCDateTime(str(gps_start)))
         file_list.sort()
-        # num_sta = 4000
     # memory_in_bytes = len(data_size) * single_time_len * params['samplerate_in_use']
     # memeo_need_single = memory_in_bytes / (1024 ** 2)
     # xishu = cc_len / params['time_len']
@@ -727,11 +769,14 @@ def cut_cal_data(params, callback_func, callback_plotdata, callback_str, callbac
     # numfiles = free_size / (2 * memeo_need_single)
     # if numfiles >= len(file_list):
     # numfiles = len(file_list)
-    samples_per_file = round(params['time_len']) * int(params['samplerate_in_use'])
+    samples_per_file = (
+        round(params['time_len'] * params['samplerate_in_use']) if is_h5
+        else round(params['time_len']) * int(params['samplerate_in_use'])
+    )
     # max_files = int(free_size / (num_sta * samples_per_file * 4 / (1024 ** 2))) // 2  # 安全系数
-    max_files = 60
+    max_files = max(1, int(params.get('files_num', 60)))
     num_files = min(len(file_list), max_files)
-    if params['datatype'] == 'h5' or 'H5':
+    if is_h5:
         data_all = np.zeros((num_sta, num_files, samples_per_file), dtype=np.float32)
     max_threads = os.cpu_count()  #
 
@@ -753,53 +798,59 @@ def cut_cal_data(params, callback_func, callback_plotdata, callback_str, callbac
         batch_end = batch_start + batch_span
         print(il)
         callback_func(int(round(batch_start)))
-        if params['datatype'] == 'h5' or 'H5':
+        if is_h5:
 
             def process_single_file(file_t, num):
-                et_temp = None
-                st_temp = None
                 if not stop_flag():
                     return
                 # for num in range(len(file_list[il:il + batch_size])):
                 """处理单个HDF5文件"""
                 with h5py.File(file_t, 'r') as f:  # 上下文管理器自动管理文件
-                    # data = read_data(file_list[num], data_struct)  # 假设read_data已优化
+                    if data_struct not in f or f[data_struct].ndim != 2:
+                        raise ValueError(f"Expected a two-dimensional dataset {data_struct!r} in {file_t}")
+                    dataset = f[data_struct]
+                    metadata = read_data(f, data_struct, para=True, data_temp=False)
+                    try:
+                        validate_h5_sampling(h5_input, metadata, dataset.shape[0])
+                        validate_h5_spacing(h5_input, metadata)
+                        if read_b_ch is None and dataset.shape[1] != num_sta:
+                            raise ValueError(f"Expected {num_sta} channels, found {dataset.shape[1]}.")
+                        if read_e_ch is not None and read_e_ch > dataset.shape[1]:
+                            raise ValueError(f"Requested channel range exceeds {dataset.shape[1]} channels.")
+                        expected = round(h5_input['time_len'] * h5_input['samplerate'])
+                        if dataset.shape[0] != expected:
+                            raise ValueError(
+                                f"Fixed-length correlation expects {expected} time samples, "
+                                f"found {dataset.shape[0]}; check for gaps or partial files."
+                            )
+                    except ValueError as exc:
+                        raise ValueError(f"{file_t}: {exc}") from exc
+                    if file_t != file_list[0]:
+                        for key, value in metadata.items():
+                            if key.endswith('_warning') and not value.startswith("No waveform sampling rate"):
+                                callback_str(f"{file_t}: {value}")
                     if read_b_ch is None:
-                        data = f[data_struct][:]
+                        data = dataset[:]
                     else:
-                        data = f[data_struct][:, read_b_ch:read_e_ch]
+                        data = dataset[:, read_b_ch:read_e_ch]
                     data = np.array(data).transpose()
                     # 向量化滤波和下采样
-                    if len(data[-1]) > params['time_len'] * samplerate_org + 1000:
-                        data = signal.decimate(data, 4, axis=1, zero_phase=True)
-                        len_temp = params['time_len'] * samplerate_org * 1 - len(data[-1])
-                    else:
-                        len_temp = params['time_len'] * samplerate_org * 1 - len(data[-1])
-                    if len_temp > 0:
-                        data = np.pad(data, ((0, 0), (0, int(len_temp) + 1)), 'constant', constant_values=0)
-                    if tt_temp:
+                    if decimation_h5 > 1:
                         # data = signal.filtfilt(b, a, data, axis=1)
-                        data_all[len_sta:, num, :] = signal.decimate(data, int(1 / de_factor), ftype='iir', axis=1, zero_phase=True)
+                        data_all[:, num, :] = signal.decimate(data, decimation_h5, ftype='iir', axis=1, zero_phase=True)
                         # data_all_t = data_all
                         # data_all[:, num, :] = signal.medfilt(data_all[:, num, :])
                         # data_all[:, num, :] = fk_f(data_all[:, num, :], dt=0.02, dx=8.18, w=20, show=False, freq_window=5)
                     else:
                         data_all[:, num, :] = data
                         # data_all[:, num, :] = signal.medfilt(data)
-                    if num == batch_size - 1:
-                        params_temp = read_data(file_t, data_struct, para=True, data_temp=False)
-                        # callback_str2(params_temp['endtime'])
-                        # et_temp = params_temp['endtime']
-                    if num == 0:
-                        params_temp = read_data(file_t, data_struct, para=True, data_temp=False)
-                        st_temp = params_temp['starttime']
                 # return et_temp, st_temp
 
             with ThreadPoolExecutor(max_workers=max_threads) as executor:
                 futures = [executor.submit(process_single_file, file, ibch)
                            for ibch, file in enumerate(file_list[il:il + batch_size])]
-                for _ in tqdm(as_completed(futures), total=len(futures), desc="Processing files"):
-                    pass
+                for future in tqdm(as_completed(futures), total=len(futures), desc="Processing files"):
+                    future.result()
         elif params['datatype'] == 'tdms' or params['datatype'] == 'TDMS':
             if TdmsFile is None:
                 raise RuntimeError(
@@ -824,7 +875,7 @@ def cut_cal_data(params, callback_func, callback_plotdata, callback_str, callbac
                 ref_group = valid_groups[0]
                 ch_names = [ch.name for ch in ref_group.channels()]
                 nch = len(ch_names)
-                nt_min = int(round(params['time_len'])*params['samplerate'])
+                nt_min = int(round(params['time_len']) * samplerate_org)
 
                 # ---------- 3. 预分配 ----------
                 nt_total = nt_min * len(valid_groups)
@@ -842,19 +893,24 @@ def cut_cal_data(params, callback_func, callback_plotdata, callback_str, callbac
 
                     for ich, name in enumerate(ch_names):
                         if name in ch_dict:
-                            if len(data[ich, t0:t1]) == len(ch_dict[name][:]):
-                                data[ich, t0:t1] = ch_dict[name][:]
-                            elif len(data[ich, t0:t1]) > len(ch_dict[name][:]):
-                                data[ich, t0:t1] = np.concatenate((ch_dict[name][:], np.zeros((len(data[ich, t0:t1])-len(ch_dict[name][:])))))
-                            else:
-                                data[ich, t0:t1] = ch_dict[name][:]
+                            values = np.asarray(ch_dict[name][:])
+                            copy_length = min(nt_min, len(values))
+                            data[ich, t0:t0 + copy_length] = values[:copy_length]
                         else:
                             # 缺失 channel：保持 fill_value
                             pass
 
                     t_index += 1
                 if tt_temp:
-                    data_all[len_sta:, num, :] = signal.decimate(data, 2, n=None, ftype='iir', axis=-1, zero_phase=True)
+                    decimation_factor = int(round(1 / de_factor))
+                    data_all[len_sta:, num, :] = signal.decimate(
+                        data,
+                        decimation_factor,
+                        n=None,
+                        ftype='iir',
+                        axis=-1,
+                        zero_phase=True,
+                    )
                 else:
                     data_all[:, num, :] = data
                 print(num)
@@ -968,11 +1024,17 @@ def cut_cal_data(params, callback_func, callback_plotdata, callback_str, callbac
         e2 = time.time()
         print('cc_lost:{%f}' % (e2 - e1))
         # print(corr_all_t)
+        device_props = cp.cuda.runtime.getDeviceProperties(cp.cuda.Device().id)
+        numpy_backend = int(device_props['major']) >= 12
         if corr_all_t[0].shape[-1] != params['samplerate_in_use'] * params['cc_len']:
-            # corr_all_t = cp.array(corr_all_t)
-            corr_all_t = signal.decimate(cp.asnumpy(cp.array(corr_all_t)),
-                                         int(corr_all_t[0].shape[-1] * 2 / (
-                                                 params['samplerate_in_use'] * params['cc_len'])))
+            corr_array = np.asarray(corr_all_t) if numpy_backend else cp.asnumpy(cp.array(corr_all_t))
+            corr_all_t = signal.decimate(
+                corr_array,
+                int(corr_all_t[0].shape[-1] * 2 / (
+                    params['samplerate_in_use'] * params['cc_len']
+                )),
+                axis=-1,
+            )
         # task2 = asyncio.create_task(conc(corr_all, corr_all_t))
         # x = cp.asarray(x)
         # y = cp.asarray(y)
@@ -995,20 +1057,39 @@ def cut_cal_data(params, callback_func, callback_plotdata, callback_str, callbac
         #     data_temp2save = np.array(cp.array(corr_all_t).squeeze().get())
         #     print(il)
         if il == 0 and idx == 0:
-            corr_all = cp.expand_dims(cp.array(corr_all_t), axis=-2)
+            if numpy_backend:
+                corr_all = np.expand_dims(np.asarray(corr_all_t), axis=-2)
+            else:
+                corr_all = cp.expand_dims(cp.array(corr_all_t), axis=-2)
             corr_all_stack = corr_all
         else:
             if os.path.exists(params['outputdir'] + f'/cc.h5') and temp == 0:
                 corr_all_stack, _ = np.array(read_single_h5(params['outputdir'] + f'/cc.h5'))
-                corr_all_stack = cp.expand_dims(cp.array(corr_all_stack), axis=-2)
+                if numpy_backend:
+                    corr_all_stack = np.expand_dims(np.asarray(corr_all_stack), axis=-2)
+                else:
+                    corr_all_stack = cp.expand_dims(cp.array(corr_all_stack), axis=-2)
                 temp = 1
-            corr_all = cp.concatenate((corr_all_stack, cp.expand_dims(cp.array(corr_all_t), axis=-2)),
-                                      axis=-2)
-            for sor in range(len(corr_all)):
-                # corr_all_stack[sor] = cp.expand_dims(pws_time_domain_new(corr_all[sor], power=2), axis=-2)
-                corr_all_stack[sor] = cp.expand_dims(linear_stack_gpu(corr_all[sor]), axis=-2)
+            if numpy_backend:
+                corr_all = np.concatenate(
+                    (corr_all_stack, np.expand_dims(np.asarray(corr_all_t), axis=-2)),
+                    axis=-2,
+                )
+                corr_all_stack = np.mean(corr_all, axis=-2, keepdims=True)
+            else:
+                corr_all = cp.concatenate(
+                    (corr_all_stack, cp.expand_dims(cp.array(corr_all_t), axis=-2)),
+                    axis=-2,
+                )
+                for sor in range(len(corr_all)):
+                    corr_all_stack[sor] = cp.expand_dims(
+                        linear_stack_gpu(corr_all[sor]), axis=-2
+                    )
         # callback_plotdata(np.array(cp.array(corr_all_t).get()))
-        callback_plotdata(np.array(cp.squeeze(corr_all_stack, axis=-2).get()))
+        if numpy_backend:
+            callback_plotdata(np.squeeze(corr_all_stack, axis=-2))
+        else:
+            callback_plotdata(np.array(cp.squeeze(corr_all_stack, axis=-2).get()))
 
         # del x
         # del y
@@ -1016,7 +1097,10 @@ def cut_cal_data(params, callback_func, callback_plotdata, callback_str, callbac
         del corr_all_t
 
         callback_func(int(round(batch_end)))
-        data_temp2save = np.array(cp.squeeze(corr_all_stack, axis=-2).get())
+        if numpy_backend:
+            data_temp2save = np.squeeze(corr_all_stack, axis=-2)
+        else:
+            data_temp2save = np.array(cp.squeeze(corr_all_stack, axis=-2).get())
         ncf_dir = os.path.join(params['outputdir'], 'NCF')
         os.makedirs(ncf_dir, exist_ok=True)
         write_single_h5(os.path.join(ncf_dir, 'cc2.h5'), data_temp2save, params=params)
@@ -1083,6 +1167,133 @@ def ncf_slced(filename):
         data_raw = read_single_h5(files[i])
 
 
+def _suppress_resonances_numpy(data, smooth_win=11, thresh_mult=3.0,
+                                expand_bins=2, eps=1e-12):
+    psd = np.mean(np.abs(data) ** 2, axis=tuple(range(data.ndim - 1)))
+    width = smooth_win if smooth_win % 2 else smooth_win + 1
+    baseline = np.convolve(psd, np.ones(width) / width, mode='same')
+    peaks = psd > baseline * thresh_mult
+    if expand_bins:
+        peaks = np.convolve(
+            peaks.astype(np.int8), np.ones(2 * expand_bins + 1), mode='same'
+        ) > 0
+    keep = ~peaks
+    if keep.all():
+        return data
+    good = np.flatnonzero(keep)
+    replacement = baseline if good.size < 2 else np.interp(
+        np.arange(psd.size), good, psd[good]
+    )
+    scale = np.sqrt(replacement / (psd + eps))
+    return data * scale.reshape((1,) * (data.ndim - 1) + (-1,))
+
+
+def _whiten_spectra_numpy(spectra, params):
+    nfft = spectra.shape[-1]
+    half = nfft // 2
+    freq = np.fft.fftfreq(nfft, d=float(params['delta']))[:half]
+    selected = np.flatnonzero(
+        (freq >= float(params['freqmin'])) & (freq <= float(params['freqmax']))
+    )
+    if selected.size == 0:
+        raise ValueError('The whitening frequency band contains no FFT bins')
+
+    left, right = int(selected[0]), int(selected[-1])
+    low = max(1, left - 100)
+    high = min(half, right + 100)
+    spectra[..., :low] = 0
+    if left > low:
+        taper = np.cos(np.linspace(np.pi / 2, np.pi, left - low)) ** 2
+        spectra[..., low:left] = taper * np.exp(1j * np.angle(spectra[..., low:left]))
+
+    if params['freq_norm'] == 'phase_only':
+        spectra[..., left:right] = np.exp(1j * np.angle(spectra[..., left:right]))
+    else:
+        width = max(1, 2 * int(params['smooth_N']) + 1)
+        kernel_shape = (1,) * (spectra.ndim - 1) + (width,)
+        smooth = signal.convolve(
+            np.abs(spectra[..., left:right]),
+            np.ones(kernel_shape) / width,
+            mode='same',
+        )
+        spectra[..., left:right] /= np.maximum(smooth, np.finfo(float).eps)
+
+    if high > right:
+        taper = np.cos(np.linspace(0, np.pi / 2, high - right)) ** 2
+        spectra[..., right:high] = taper * np.exp(1j * np.angle(spectra[..., right:high]))
+    spectra[..., high:half] = 0
+    spectra[..., -half + 1:] = np.flip(
+        np.conj(spectra[..., 1:half]), axis=-1
+    )
+    return spectra
+
+
+def _pws_numpy(arr, stack_axis):
+    mask = ~np.isnan(arr)
+    valid = np.maximum(np.sum(mask, axis=stack_axis), 1)
+    clean = np.nan_to_num(arr)
+    analytic = signal.hilbert(clean, axis=-1)
+    phase_stack = np.sum(np.exp(1j * np.angle(analytic)) * mask, axis=stack_axis) / valid
+    weight = np.abs(phase_stack) ** 2
+    weighted = np.sum(clean * np.expand_dims(weight, stack_axis) * mask, axis=stack_axis)
+    return weighted / valid
+
+
+def _corrs_cor_numpy(data_all, params, sou_ind, callback_func,
+                     progress_start, progress_end):
+    c_range = int(params['c_range'])
+    source_indices = list(range(
+        int(params['b_ch']), int(params['e_ch']) - c_range - 1, int(params['step'])
+    ))
+    total = max(len(source_indices), 1)
+    nfft = data_all.shape[-1]
+    half = nfft // 2
+    results = []
+
+    for source_number, source in enumerate(source_indices):
+        callback_func(int(round(
+            progress_start
+            + (progress_end - progress_start) * (source_number + 1) / total
+        )))
+        window = np.asarray(data_all[source:source + c_range + 1], dtype=np.float64)
+        window = _suppress_resonances_numpy(window)
+        spectra = _whiten_spectra_numpy(np.fft.fft(window, n=nfft, axis=-1), params)
+        valid = sou_ind[source] * sou_ind[source:source + c_range + 1]
+
+        if params['substack']:
+            spectra *= valid[..., None]
+            offset_stacks = []
+            for offset in range(spectra.shape[0]):
+                first = spectra if offset == 0 else spectra[:-offset]
+                second = spectra if offset == 0 else spectra[offset:]
+                corr = np.conj(first) * second
+                corr[..., :half] -= np.mean(corr[..., :half], axis=-1, keepdims=True)
+                corr[..., -half + 1:] = np.flip(
+                    np.conj(corr[..., 1:half]), axis=-1
+                )
+                corr[..., half] = 0
+                corr[..., 0] = 0
+                time_corr = np.fft.ifftshift(
+                    np.fft.ifft(corr, n=nfft, axis=-1), axes=-1
+                ).real.reshape(-1, nfft)
+                offset_stacks.append(_pws_numpy(time_corr, stack_axis=0))
+            results.append(np.asarray(offset_stacks))
+        else:
+            corr = np.conj(spectra[0]) * spectra
+            corr[..., :half] -= np.mean(corr[..., :half], axis=-1, keepdims=True)
+            corr[..., -half + 1:] = np.flip(
+                np.conj(corr[..., 1:half]), axis=-1
+            )
+            corr[..., half] = 0
+            corr[..., 0] = 0
+            time_corr = np.fft.ifftshift(
+                np.fft.ifft(corr, n=nfft, axis=-1), axes=-1
+            ).real
+            time_corr *= valid[..., None]
+            results.append(_pws_numpy(time_corr, stack_axis=1))
+    return results
+
+
 def corrs_cor(
         data_all,
         cal_params,
@@ -1091,6 +1302,13 @@ def corrs_cor(
         progress_start=35.0,
         progress_end=95.0,
 ):
+    device_props = cp.cuda.runtime.getDeviceProperties(cp.cuda.Device().id)
+    if int(device_props['major']) >= 12:
+        return _corrs_cor_numpy(
+            data_all, cal_params, sou_ind, callback_func,
+            progress_start, progress_end,
+        )
+
     c_range = cal_params['c_range']
     step = cal_params['step']
     corr_all = []
@@ -2219,6 +2437,80 @@ def beamforming_analysis(data, x, y, fs, win_len=1500, n_windows=2,
     return detected_azimuths
 
 
+def _beamforming_analysis_torch(data, x, y, fs, win_len, n_windows,
+                                azimuth_step, slowness_min,
+                                slowness_max, slowness_points):
+    """Torch CUDA backend used when CuPy cannot JIT kernels for the GPU."""
+    if isinstance(data, cp.ndarray):
+        data = cp.asnumpy(data)
+    if isinstance(x, cp.ndarray):
+        x = cp.asnumpy(x)
+    if isinstance(y, cp.ndarray):
+        y = cp.asnumpy(y)
+
+    device = torch.device('cuda')
+    data_gpu = torch.as_tensor(np.asarray(data), dtype=torch.float32, device=device)
+    x_gpu = torch.as_tensor(np.asarray(x), dtype=torch.float32, device=device)
+    y_gpu = torch.as_tensor(np.asarray(y), dtype=torch.float32, device=device)
+    n_stations, npts = data_gpu.shape
+
+    azimuths_cpu = np.arange(0, 360, azimuth_step, dtype=np.float32)
+    slownesses_cpu = np.linspace(
+        slowness_min, slowness_max, slowness_points, dtype=np.float32
+    )
+    azimuths = torch.as_tensor(azimuths_cpu, device=device)
+    az_rad = azimuths * (np.pi / 180.0)
+    slownesses = torch.as_tensor(slownesses_cpu, device=device)
+    proj = (
+        x_gpu[:, None] * torch.cos(az_rad)[None, :]
+        + y_gpu[:, None] * torch.sin(az_rad)[None, :]
+    )
+
+    if n_windows <= 1:
+        start_indices = np.array([0], dtype=int)
+    else:
+        start_indices = np.linspace(0, npts - win_len, n_windows, dtype=int)
+
+    detected_azimuths = []
+    all_beam_power = []
+    det_slow_idx = 0
+    for start in start_indices:
+        end = min(int(start + win_len), npts)
+        start = max(0, end - win_len)
+        window = data_gpu[:, start:end]
+        nfft = next_pow_2(window.shape[1])
+        freqs = torch.fft.rfftfreq(nfft, d=1.0 / float(fs), device=device)
+        data_f = torch.fft.rfft(window, n=nfft, dim=1).transpose(0, 1)
+        beam_power = torch.empty(
+            (slownesses.numel(), azimuths.numel()),
+            dtype=torch.float32,
+            device=device,
+        )
+
+        for si, slow in enumerate(slownesses):
+            delays = (proj * slow) / 1000.0
+            phase = torch.exp(
+                -2j * torch.pi * freqs[:, None, None] * delays[None, :, :]
+            )
+            summed = torch.sum(data_f[:, :, None] * phase, dim=1)
+            beam_power[si] = torch.mean(torch.abs(summed), dim=0)
+
+        flat_idx = int(torch.argmax(beam_power).item())
+        det_slow_idx, det_az_idx = np.unravel_index(
+            flat_idx, tuple(beam_power.shape)
+        )
+        detected_azimuths.append(float(azimuths_cpu[det_az_idx]))
+        all_beam_power.append(beam_power.detach().cpu().numpy())
+
+    return (
+        detected_azimuths,
+        all_beam_power,
+        slownesses_cpu,
+        azimuths_cpu,
+        int(det_slow_idx),
+    )
+
+
 def beamforming_analysis_gpu(data, x, y, fs,
                              win_len=1500, n_windows=2,
                              azimuth_step=5,
@@ -2237,6 +2529,13 @@ def beamforming_analysis_gpu(data, x, y, fs,
     返回:
       detected_azimuths: 列表，每个时窗检测到的方位角（度）
     """
+
+    device_props = cp.cuda.runtime.getDeviceProperties(cp.cuda.Device().id)
+    if int(device_props['major']) >= 12:
+        return _beamforming_analysis_torch(
+            data, x, y, fs, win_len, n_windows, azimuth_step,
+            slowness_min, slowness_max, slowness_points,
+        )
 
     # --------- 将输入转为 CuPy ---------
     data_gpu = cp.asarray(data)  # (n_stations, npts)

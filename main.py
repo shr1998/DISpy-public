@@ -57,6 +57,7 @@ from dispersion_centerline import (
     order_centerlines_by_min_frequency,
 )
 from dispersion_params import CC_DATA_PARAMETER_KEYS, resolve_dispersion_params
+from h5_auto import resolve_h5_config_paths, resolve_h5_files
 
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 
@@ -2340,7 +2341,7 @@ class inv_Window(QMainWindow, inv_w):
         self.d = np.asarray([float(layer['d'][0]) for layer in layer_defs], dtype=float)
         self.channel_name = list(self.disp_temp_all.keys())
         self.paramshow_2.setRowCount(len(layer_defs))
-        self.paramshow_2.setHorizontalHeaderLabels(["d (km)", "Vs (m/s)", "density (kg/m³)"])
+        self.paramshow_2.setHorizontalHeaderLabels(["d (km)", "Vs (m/s)", "density (g/cm³)"])
         self.runinv.clicked.connect(self.disp_inv)
         self.reinvert_btn = QPushButton("single inv")
         self.reinvert_btn.setObjectName("reinvert_current")
@@ -4241,8 +4242,12 @@ class run_cc(QThread):
         callback_str1 = self.progress_str1.emit
         callback_str2 = self.progress_str2.emit
         callback_str3 = self.progress_str3.emit
-        cut_cal_data(self.params, callback_func, callback_plotdata, callback_str1, callback_str2, callback_str3,
-                     stop_flag=lambda: self._is_running)
+        try:
+            cut_cal_data(self.params, callback_func, callback_plotdata, callback_str1, callback_str2, callback_str3,
+                         stop_flag=lambda: self._is_running)
+        except Exception as exc:
+            self.finished_signal.emit(f"Cross-correlation failed: {exc}")
+            return
         self.progress_signal.emit(100)
         self.finished_signal.emit('Work Done!')
 
@@ -5139,13 +5144,20 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         #     return
         # data, params_temp = read_data(params['example_path'])  # 数据和参数读取
         # params.update(params_temp)  # 参数更新
-        if str(self.params.get('datatype', '')).lower() == 'h5':
-            with h5py.File(self.params['example_path'], 'r') as f:
-                data_struct = finddatastruct(f)
-            self.params_temp = read_data(self.params['example_path'], data_struct=data_struct, para=True,
-                                         data_temp=False)  # 数据和参数读取
-            self.params.update(self.params_temp)  # 参数更新
-            self.params_temp.update(self.params)
+        if str(self.params.get('datatype', '')).lower() in ('h5', 'hdf5'):
+            try:
+                files = resolve_h5_files(
+                    self.params.get('data_path'),
+                    self.params.get('shape') if self.params.get('files_jug') == 'mul' else None,
+                )
+                self.params_temp = read_data(files[0], para=True, data_temp=False)
+                for key, value in self.params_temp.items():
+                    self.params.setdefault(key, value)
+                self.params_temp.update(self.params)
+            except (OSError, ValueError, KeyError) as exc:
+                QMessageBox.warning(self, "HDF5 input", str(exc))
+                self.ccrun.setEnabled(True)
+                return
 
         # params.update(self.params_temp)  # 参数更新
         self.load_properties()
@@ -5339,36 +5351,30 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         )
 
     def plot_with_matplotlib(self, cc_data):
-        # try:
-        pic_num = int(self.picchose.text())
-        step = self.params['step']
-        b_ch = int(self.params['b_ch'])
-        ncc = len(self.cc_data)
-        i_pic = (pic_num - b_ch) // step
-        i_pic = max(0, min(i_pic, ncc - 1))
-        self.i_pic = i_pic
-        # temp = 0
-        #
-        # if hasattr(self, 'i_pic_temp') and self.i_pic_temp != int(self.picchose.text()):
-        #     temp = 1
-        # pic_num = int(self.picchose.text())
-        # # self.scene.clear()
-        # i_pic = (pic_num)/ self.params['step']
-        # self.i_pic_temp = pic_num
-        #
-        # if not hasattr(self, 'i_pic') or temp == 1:
-        #     self.i_pic = i_pic-int(self.params['b_ch']/self.params['step'])
-        #     self.pic_num_cc = pic_num
-        #
-        # if self.i_pic < 0:
-        #     self.i_pic = len(self.cc_data) + self.i_pic
-        # elif self.i_pic > len(self.cc_data):
-        #     self.i_pic = self.i_pic - len(self.cc_data)
-        # 检查 cc_data 的形状
-        if cc_data.squeeze().ndim != 3:
-            raise ValueError("cc_data must be a three-dimensional array")
-        cc_data = cc_data.squeeze()
-        self.cc_plot.plot(cc_data, int(self.i_pic), self.params)
+        try:
+            array = np.asarray(cc_data)
+            if array.ndim != 3:
+                array = array.squeeze()
+            if array.ndim != 3 or not array.size:
+                raise ValueError("Load cross-correlation data before plotting.")
+            try:
+                channel = int(self.picchose.text().strip())
+            except ValueError:
+                raise ValueError("Enter an integer channel number before plotting.") from None
+            step = int(self.params['step'])
+            if step <= 0:
+                raise ValueError("Channel step must be positive.")
+            origin = int(self.params.get('channel_origin', self.params['b_ch']))
+            index = (channel - origin) // step
+            last = origin + step * (len(array) - 1)
+            if not origin <= channel <= last:
+                raise ValueError(f"Channel must be between {origin} and {last}.")
+            if (channel - origin) % step:
+                raise ValueError(f"Enter a processed channel: start {origin}, step {step}.")
+            self.cc_plot.plot(array, index, self.params)
+            self.i_pic = index
+        except (ValueError, TypeError, KeyError, IndexError) as exc:
+            QMessageBox.warning(self, "Cross-correlation plot", str(exc))
 
     # except:
     #     return
@@ -5445,6 +5451,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
             self.params_all = data
             self.params = self.params_all.get("cc", {}).copy()
+            resolve_h5_config_paths(self.params, file_path)
             if self.cc_file_params:
                 self.params.update(self.cc_file_params)
             self.params_inv = _prune_inv_params(self.params_all.get("inv_para", {}))

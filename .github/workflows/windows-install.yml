@@ -1,0 +1,49 @@
+name: Windows clean install
+
+on:
+  pull_request:
+  push:
+    branches: [main, 'codex/srl-reproducibility']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  install-and-test:
+    runs-on: windows-2022
+    timeout-minutes: 35
+    env:
+      PYTHONNOUSERSITE: '1'
+      QT_QPA_PLATFORM: offscreen
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+          architecture: x64
+      - name: Install into an isolated environment
+        shell: pwsh
+        run: |
+          python -m venv .venv
+          $py = '.\.venv\Scripts\python.exe'
+          & $py -m pip install --disable-pip-version-check 'pip==26.3'
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $py -m pip install --only-binary=:all: -r packaging/requirements-win-gpu-py310.txt
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $py -m pip install --only-binary=:all: 'https://download.pytorch.org/whl/cu128/torch-2.7.1%2Bcu128-cp310-cp310-win_amd64.whl#sha256=5174f02de8ca14df87c8e333c4c39cf3ce93a323c9d470d690301d110a053b3c' 'https://download.pytorch.org/whl/cu128/torchvision-0.22.1%2Bcu128-cp310-cp310-win_amd64.whl'
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $py -m pip check
+          exit $LASTEXITCODE
+      - name: Test imports, HDF5, Qt input handling and CPU regressions
+        shell: pwsh
+        run: |
+          $env:NUMBA_CACHE_DIR = Join-Path $env:RUNNER_TEMP 'dispy-numba'
+          $py = '.\.venv\Scripts\python.exe'
+          & $py -c 'import main, cupy, torch; print(torch.__version__, cupy.__version__)'
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $py -m unittest -v test_h5_auto test_gui_input test_dispersion_params test_dispersion_centerline test_dispersion_methods
+          exit $LASTEXITCODE
