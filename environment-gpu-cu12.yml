@@ -1,0 +1,18 @@
+# Clean Conda environment for DISpy with CUDA 12.x GPU acceleration (Windows/Linux x64).
+# Tested with Python 3.10, CUDA 12.8 runtime/toolkit, NVIDIA Driver 610.88 (RTX 5060 Ti).
+# Usage:
+#   conda env create -f environment-gpu-cu12.yml
+#   conda activate dispy-py310-cu12
+#   python -m unittest discover -s . -p "test_*.py" -v
+name: dispy-py310-cu12
+channels:
+  - conda-forge
+  - defaults
+dependencies:
+  - python=3.10
+  - pip>=24.0
+  - pip:
+      - --extra-index-url https://download.pytorch.org/whl/cu128
+      - -r requirements-gpu-cu12.txt
+      - torch==2.7.1+cu128
+      - torchvision==0.22.1+cu128

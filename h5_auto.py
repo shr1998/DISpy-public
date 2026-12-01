@@ -11,7 +11,8 @@ from __future__ import annotations
 import re
 import os
 import datetime as _datetime
-from glob import has_magic
+from contextlib import nullcontext
+from glob import glob as glob_module_glob, has_magic
 from pathlib import Path
 from typing import Any
 
@@ -213,20 +214,26 @@ def resolve_h5_files(data_path, pattern=None):
     """Resolve a literal HDF5 file, a directory, or a filename pattern."""
     if not data_path:
         raise FileNotFoundError("Specify an HDF5 file or data directory.")
-    path = Path(data_path).expanduser()
+    raw_path = str(data_path).strip()
+    if not raw_path:
+        raise FileNotFoundError("Specify an HDF5 file or data directory.")
+    clean_pattern = str(pattern).strip() if pattern is not None and str(pattern).strip() else None
+    path = Path(raw_path).expanduser()
     suffixes = {".h5", ".hdf5"}
     if path.is_file():
         candidates = [path]
     elif path.is_dir():
-        candidates = path.glob(pattern or "*")
-    elif has_magic(path.name) and path.parent.is_dir() and not pattern:
+        candidates = path.glob(clean_pattern or "*")
+    elif has_magic(path.name) and path.parent.is_dir() and not clean_pattern:
         candidates = path.parent.glob(path.name)
+    elif has_magic(raw_path):
+        candidates = [Path(p) for p in sorted(glob_module_glob(raw_path))]
     else:
         candidates = []
     matches = sorted({str(p.resolve()) for p in candidates
                       if p.is_file() and p.suffix.lower() in suffixes})
     if not matches:
-        raise FileNotFoundError(f"No HDF5 files matched {str(path)!r} (pattern={pattern!r})")
+        raise FileNotFoundError(f"No HDF5 files matched {str(path)!r} (pattern={clean_pattern!r})")
     return matches
 
 
@@ -236,8 +243,11 @@ def resolve_h5_config_paths(params, config_path):
         return
     base = Path(config_path).resolve().parent
     for key in ("data_path", "example_path"):
-        if params.get(key):
-            params[key] = str(base / Path(params[key]).expanduser())
+        val = params.get(key)
+        if isinstance(val, str):
+            val = val.strip()
+        if val:
+            params[key] = str(base / Path(val).expanduser())
 
 
 def _normalized_name(name):
@@ -307,6 +317,34 @@ def _matches_sample_count(rate, seconds, time_samples):
     return abs(rate * seconds - time_samples) <= max(1, time_samples * 0.01)
 
 
+def _waveform_sample_clock(file_or_path, data_struct, shape):
+    if not data_struct or len(shape) != 2 or shape[0] < 3:
+        return None
+    name = data_struct.strip("/") + "Time"
+    owns_file = isinstance(file_or_path, (str, bytes, os.PathLike))
+    with (h5py.File(file_or_path, "r") if owns_file else nullcontext(file_or_path)) as handle:
+        clock = handle.get(name)
+        if not isinstance(clock, h5py.Dataset) or clock.shape != (shape[0],) or clock.dtype.kind not in "iu":
+            return None
+        first, second = map(int, clock[:2])
+        last = int(clock[-1])
+        step = second - first
+        if step <= 0 or last - first != (shape[0] - 1) * step or last > np.iinfo(np.int64).max:
+            return None
+        rates = [scale / step for scale in (1, 1_000, 1_000_000, 1_000_000_000)
+                 if 315532800 <= first / scale <= last / scale <= 4133980800
+                 and _RATE_RANGE[0] <= scale / step <= _RATE_RANGE[1]]
+        if len(rates) != 1:
+            return None
+        previous = first
+        for start in range(1, shape[0], 65536):
+            ticks = np.asarray(clock[start:start + 65536], dtype=np.int64)
+            if int(ticks[0]) - previous != step or not np.all(np.diff(ticks) == step):
+                return None
+            previous = int(ticks[-1])
+    return rates[0], name
+
+
 def validate_h5_spacing(params, metadata):
     spacing = _quantity(params.get("dr", metadata.get("dr")), "", {"m": 1}, "m", _SPACING_RANGE)
     if spacing is None:
@@ -354,15 +392,30 @@ def read_h5_params(file_or_path, data_struct=None):
             pass
 
     shape = datasets.get(params.get("data_struct"), {}).get("shape", ())
+    clock = _waveform_sample_clock(file_or_path, data_struct, shape)
+    if clock:
+        clock_rate, clock_source = clock
+        clock_duration = shape[0] / clock_rate
+        if "time_len_warning" in params or (
+            "time_len" in params and not _matches_sample_count(clock_rate, params["time_len"], shape[0])
+        ):
+            params["time_len_warning"] = "HDF5 header times disagree with the waveform sample clock; using the sample clock duration."
+        params["time_len"] = clock_duration
+        params["time_len_source"] = clock_source
 
     def parse_rate(value, unit):
         rate = _quantity(value, unit, _RATE_UNITS, "hz", _RATE_RANGE)
+        if clock and rate is not None and not np.isclose(rate, clock_rate, rtol=1e-6, atol=0):
+            return None
         if rate is not None and len(shape) == 2 and "time_len" in params:
             if not _matches_sample_count(rate, params["time_len"], shape[0]):
                 return None
         return rate
 
     resolve("samplerate", parse_rate, _RATE_UNITS)
+    if clock and "samplerate" not in params:
+        params["samplerate"] = clock_rate
+        params["samplerate_source"] = clock_source
     resolve("dr", lambda v, u: _quantity(v, u, _DISTANCE_UNITS, "m", _SPACING_RANGE), _DISTANCE_UNITS)
     if "samplerate" in params:
         params["delta"] = 1.0 / params["samplerate"]

@@ -3,6 +3,7 @@ import unittest
 from pathlib import Path
 
 import h5py
+import numpy as np
 
 from h5_auto import (
     read_h5_params, resolve_h5_config_paths, resolve_h5_files, validate_h5_sampling, validate_h5_spacing,
@@ -98,6 +99,22 @@ class H5InputTests(unittest.TestCase):
         metadata = read_h5_params(self.path)
         self.assertNotIn("time_len", metadata)
         self.assertIn("must follow", metadata["time_len_warning"])
+
+    def test_sample_clock_overrides_incorrect_header_duration(self):
+        with h5py.File(self.path, "a") as handle:
+            raw = handle["Acquisition/Raw[0]"]
+            raw.attrs["OutputDataRate"] = 200
+            raw.attrs["PartEndTime"] = "2022-03-25T00:03:00Z"
+            ticks = 1648166400000000 + 5000 * np.arange(12000, dtype=np.uint64)
+            raw.create_dataset("RawDataTime", data=ticks)
+        metadata = read_h5_params(self.path)
+        self.assertEqual(metadata["time_len"], 60)
+        self.assertEqual(metadata["samplerate"], 200)
+        self.assertTrue(metadata["time_len_source"].endswith("/RawDataTime"))
+        self.assertIn("disagree", metadata["time_len_warning"])
+        with h5py.File(self.path, "a") as handle:
+            handle["Acquisition/Raw[0]/RawDataTime"][400] += 1
+        self.assertEqual(read_h5_params(self.path)["time_len"], 180)
 
     def test_path_forms(self):
         expected = [str(self.path.resolve())]

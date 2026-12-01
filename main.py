@@ -170,7 +170,7 @@ def sanitize_for_yaml(obj):
         return [sanitize_for_yaml(i) for i in obj]
     elif isinstance(obj, tuple):
         return tuple(sanitize_for_yaml(i) for i in obj)
-    elif isinstance(obj, (np.floating, cp.generic)):
+    elif isinstance(obj, (np.floating, cp.generic) if cp is not None else (np.floating,)):
         return float(obj)
     elif isinstance(obj, UTCDateTime):
         return obj.isoformat()
@@ -185,7 +185,7 @@ def convert_floats_in_dict(d):
     for k, v in d.items():
         if isinstance(v, dict):
             convert_floats_in_dict(v)
-        elif isinstance(v, (np.floating, cp.generic)):
+        elif isinstance(v, (np.floating, cp.generic) if cp is not None else (np.floating,)):
             d[k] = float(v)
         # 如果还有其他容器类型需要处理，可以继续扩展
     return d

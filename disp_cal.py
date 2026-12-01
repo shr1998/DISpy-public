@@ -7,7 +7,20 @@
 import math
 
 import numpy as np
-from numba import cuda
+try:
+    from numba import cuda
+    HAS_NUMBA_CUDA = True
+except Exception:
+    cuda = None
+    HAS_NUMBA_CUDA = False
+
+try:
+    import cupy as cp
+    HAS_CUPY = True
+except Exception:
+    cp = None
+    HAS_CUPY = False
+
 from scipy import fft
 import matplotlib.pyplot as plt
 from scipy.fft import fftfreq, rfftfreq
@@ -117,7 +130,15 @@ def fk_filter(data_filter, dt, dx, w=0.5, show=True, freq_window=1):
     return PP.real
 
 
-@cuda.jit
+def _cuda_jit_or_noop(*args, **kwargs):
+    if HAS_NUMBA_CUDA and cuda is not None:
+        return cuda.jit(*args, **kwargs)
+    def decorator(fn):
+        return fn
+    return decorator
+
+
+@_cuda_jit_or_noop
 def Phase_cal(f_ind, nx, x, rec_fft_n, E, fmin_ind, f, v, dx=8.18):
     i, j = cuda.grid(2)
     offset = 0
@@ -128,7 +149,7 @@ def Phase_cal(f_ind, nx, x, rec_fft_n, E, fmin_ind, f, v, dx=8.18):
             E[i, j] = E[i, j] + math.e ** (1j * 2 * math.pi * f[f_ind[i, j]] * x[i, j] / v[i]) * rec_fft_n[
                 k, f_ind[i, j]]
 
-@cuda.jit
+@_cuda_jit_or_noop
 def Phase_cal(f_ind, nx, x_dev, rec_fft_n, E_dev, fmin_ind, f_dev, v_dev, dx):
     i, j = cuda.grid(2)
     # E_dev shape: (lv, lf)
@@ -154,10 +175,59 @@ def Phase_cal(f_ind, nx, x_dev, rec_fft_n, E_dev, fmin_ind, f_dev, v_dev, dx):
         E_dev[i, j] = complex(sum_re, sum_im)
 
 
-def cal(params, cc_t, callback_func, callback_plotdata, callback_str1):
-    start_sta = int(np.ceil(params['range'][0]/params['step']))
-    end_sta = int(np.floor(params['range'][1]/params['step']))
+def _cupy_cuda_ready():
+    if not HAS_CUPY or cp is None:
+        return False
+    try:
+        return int(cp.cuda.runtime.getDeviceCount()) > 0
+    except Exception:
+        return False
+
+
+def _phase_shift_stack(rec_fft_n, f, fmin_ind, fmax_ind, v, dr, use_gpu=None):
+    """Compute complex phase-shift stack E(v, f) via CuPy GPU or NumPy CPU fallback."""
+    f_band = np.asarray(f[fmin_ind:fmax_ind], dtype=np.float64)
+    v_arr = np.asarray(v, dtype=np.float64)
+    x_arr = np.arange(rec_fft_n.shape[0], dtype=np.float64) * float(dr)
+    spec_band = np.asarray(rec_fft_n[:, fmin_ind:fmax_ind], dtype=np.complex128)
+
+    allow_gpu = _cupy_cuda_ready() if use_gpu is None else (bool(use_gpu) and _cupy_cuda_ready())
+    if allow_gpu:
+        try:
+            f_g = cp.asarray(f_band)
+            v_g = cp.asarray(v_arr)
+            x_g = cp.asarray(x_arr)
+            spec_g = cp.asarray(spec_band)
+            lv = int(v_g.size)
+            lf = int(f_g.size)
+            E_g = cp.empty((lv, lf), dtype=cp.complex128)
+            block = 32
+            for v0 in range(0, lv, block):
+                v1 = min(v0 + block, lv)
+                theta = 2.0 * cp.pi * (x_g[None, :, None] / v_g[v0:v1, None, None]) * f_g[None, None, :]
+                E_g[v0:v1] = cp.sum(cp.exp(1j * theta) * spec_g[None, :, :], axis=1)
+            return cp.asnumpy(E_g)
+        except Exception:
+            pass
+
+    E_cpu = np.empty((len(v_arr), len(f_band)), dtype=np.complex128)
+    block = 32
+    for v0 in range(0, len(v_arr), block):
+        v1 = min(v0 + block, len(v_arr))
+        theta = 2.0 * np.pi * (x_arr[None, :, None] / v_arr[v0:v1, None, None]) * f_band[None, None, :]
+        E_cpu[v0:v1] = np.sum(np.exp(1j * theta) * spec_band[None, :, :], axis=1)
+    return E_cpu
+
+
+def cal(params, cc_t, callback_func, callback_plotdata, callback_str1, use_gpu=None):
     cc_t = _ensure_cc_cube(cc_t)
+    start_sta = max(0, int(np.ceil(params['range'][0] / params['step'])))
+    end_sta = min(int(np.floor(params['range'][1] / params['step'])), cc_t.shape[0])
+    if end_sta <= start_sta:
+        raise ValueError(
+            f"Station range {params['range']} with step={params['step']} yields no valid stations "
+            f"for cc_data with {cc_t.shape[0]} source gather(s)."
+        )
     cc = cc_t[:, 1:, :]
     # files.sort(key=lambda files: files.split('_')[-1])
     fmin = params['fmin']
@@ -218,14 +288,21 @@ def cal(params, cc_t, callback_func, callback_plotdata, callback_str1):
         center = int(params['time_range'] / params['dt'])
         seisdata_full_t[:, max(0, center - 15):center + 15] = 0
             # causal
-        if params['Part'] == 'causal':
-            seisdata = seisdata_full_t[:, int(params['time_range'] / params['dt']):]
-        # print(i_sta)
-        # seisdata[i_sta, :8] = 0
-        # seisdata[i_sta, i_sta*4:] = 0
-        if params['Part'] == 'noncausal':
-            seisdata = seisdata_full_t[:, :int(params['time_range'] / params['dt'])]
-            seisdata = seisdata[:, ::-1]
+        part = str(params.get('Part', 'causal')).strip().lower()
+        t_split = int(params['time_range'] / params['dt'])
+        if part == 'causal':
+            seisdata = seisdata_full_t[:, t_split:]
+        elif part in ('noncausal', 'acausal'):
+            seisdata = seisdata_full_t[:, :t_split][:, ::-1]
+        elif part in ('both', 'symmetric'):
+            pos = seisdata_full_t[:, t_split:]
+            neg = seisdata_full_t[:, :t_split][:, ::-1]
+            n_min = min(pos.shape[1], neg.shape[1])
+            seisdata = 0.5 * (pos[:, :n_min] + neg[:, :n_min])
+        else:
+            raise ValueError(
+                f"Unsupported dispersion 'Part'={params.get('Part')!r}; expected 'causal', 'noncausal', or 'both'."
+            )
         # seisdata[i_sta, :32] = 0
         seisdata = np.ascontiguousarray(seisdata)
         n_cc = seisdata
@@ -234,13 +311,14 @@ def cal(params, cc_t, callback_func, callback_plotdata, callback_str1):
         [nx, nt] = n_cc.shape
         f = Fs * np.arange(0, (nt / 2)) / nt
 
-        fmin_ind = np.searchsorted(f, fmin) - 1
-        fmax_ind = np.searchsorted(f, fmax)
+        fmin_ind = max(1, int(np.searchsorted(f, fmin)) - 1)
+        fmax_ind = min(len(f), int(np.searchsorted(f, fmax)))
+        if fmax_ind <= fmin_ind:
+            raise ValueError(
+                f"Invalid frequency window [{fmin}, {fmax}] Hz for frequency axis [{f[0]:.3g}, {f[-1]:.3g}] Hz."
+            )
 
         freq = f[fmin_ind:fmax_ind]
-        lf = len(freq)
-        Fs = 1 / dt
-        f = Fs * np.arange(0, (nt / 2)) / nt
         rec_fft = np.zeros((nx, nt), dtype=complex)
         for j in range(nx):
             rec_fft[j, :] = fft.fft(n_cc[j, :], nt, 0)
@@ -251,15 +329,10 @@ def cal(params, cc_t, callback_func, callback_plotdata, callback_str1):
             out=np.zeros_like(rec_fft),
             where=rec_fft_amp > np.finfo(float).eps,
         )
-        rec_fft_n = cuda.to_device(rec_fft_n)
-        E = cuda.to_device(np.zeros((lv, lf), dtype=complex))
-        x = cuda.to_device(np.zeros((lv, lf), dtype=int))
-        f_ind = cuda.to_device(np.zeros((lv, lf), dtype=int))
-        temp = cuda.to_device(np.zeros((1, 1), dtype=complex))
-        Phase_cal[blockspergrid, threadperblock](f_ind, nx, x, rec_fft_n, E, fmin_ind, f, v, dr)
-        E = E.copy_to_host()
-        for j in range(E.shape[1]):
-            E[:, j] = abs(E[:, j] / max(abs(E[:, j])))
+        E = _phase_shift_stack(rec_fft_n, f, fmin_ind, fmax_ind, v, dr, use_gpu=use_gpu)
+        col_max = np.max(np.abs(E), axis=0, keepdims=True)
+        col_max = np.where(col_max > np.finfo(float).eps, col_max, 1.0)
+        E = np.abs(E) / col_max
         extent = [freq[0], freq[-1], vmin, vmax]
         # callback_plotdata(E)
         E_all.append(E.real[::-1, :])

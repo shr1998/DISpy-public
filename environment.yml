@@ -1,0 +1,21 @@
+# Clean Conda environment for DISpy (CPU-only + PyQt5 GUI + CLI, Windows/Linux x64).
+# Includes CPU-only PyTorch so GUI, NCF, dispersion, LS/AD inversion, and U-Net inference
+# all run out of the box without an NVIDIA GPU or CUDA driver.
+# Usage:
+#   conda env create -f environment.yml
+#   conda activate dispy-py310
+#   python -m unittest discover -s . -p "test_*.py" -v
+#
+# For one-step CUDA 12.x GPU setup, use environment-gpu-cu12.yml instead.
+name: dispy-py310
+channels:
+  - conda-forge
+  - defaults
+dependencies:
+  - python=3.10
+  - pip>=24.0
+  - pip:
+      - --extra-index-url https://download.pytorch.org/whl/cpu
+      - -r requirements-cpu.txt
+      - torch==2.7.1+cpu
+      - torchvision==0.22.1+cpu

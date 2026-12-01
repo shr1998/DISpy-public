@@ -21,9 +21,11 @@ nvcc --version
 
 `nvidia-smi` should list your GPU; `nvcc` should report `release 12.8`.
 The CUDA version shown by `nvidia-smi` is not the installed Toolkit version.
-CPU-only and Linux setups are not covered by this release profile.
+For **CPU-only** (no NVIDIA GPU / no CUDA) or **Linux x64** setups, use the validated Conda environments (`environment.yml`) or `Dockerfile` documented below.
 
 ### 2. Install and launch DISpy
+
+#### Option A: One-command Windows venv installer (CUDA 12.8 GPU)
 
 [Download and extract the release branch ZIP](https://github.com/shr1998/DISpy-public/archive/refs/heads/srl-reproducibility.zip)
 or clone it with Git:
@@ -49,6 +51,39 @@ the script prints `Setup passed`, launch the app:
 
 See the [Windows installation guide](docs/setup/windows-gpu-py310.md) for
 manual installation and troubleshooting.
+
+#### Option B: Validated Conda environments (Windows / Linux x64, CPU-Only & CUDA 12.x GPU)
+
+Both Conda environments below have been created from scratch and validated in clean Windows x64 Python 3.10 environments (`pip check` and full `unittest` suite passing):
+
+```bash
+# 1) CPU-only + PyQt5 GUI + CLI (no NVIDIA GPU / CUDA required; includes PyTorch CPU):
+conda env create -f environment.yml
+conda activate dispy-py310
+python -m unittest discover -s . -p "test_*.py" -v
+
+# 2) CUDA 12.x GPU + PyQt5 GUI + CLI (CuPy 13.x + PyTorch 2.7.1+cu128):
+conda env create -f environment-gpu-cu12.yml
+conda activate dispy-py310-cu12
+python -m unittest discover -s . -p "test_*.py" -v
+```
+
+#### Option C: Reproducible Docker image (Linux x64, CPU-Only / Headless or CUDA 12.x)
+
+```bash
+# CPU-only / headless image (runs unit tests at build time):
+docker build -t dispy:cpu .
+docker run --rm -e QT_QPA_PLATFORM=offscreen dispy:cpu python -m unittest discover -s /app -p "test_*.py" -v
+
+# Optional CUDA 12.x runtime base image:
+docker build --build-arg BASE_IMAGE=nvidia/cuda:12.4.1-runtime-ubuntu22.04 -t dispy:cu12 .
+```
+
+### Supported Operating Systems & CPU-Only Functionalities
+
+- **Windows 10/11 x64**: Full PyQt5 desktop GUI, CLI workflows, CUDA 12.x GPU acceleration (primary tested desktop platform: Python 3.10, CUDA 12.8 runtime/toolkit, NVIDIA Driver `>=527.41`, tested with Driver `610.88` on RTX 5060 Ti), and automatic CPU-only fallback.
+- **Linux x64** (native Conda or Docker via `Dockerfile`): Full CLI workflows, unit tests, CUDA 12.x GPU workflows (`>=525.60` driver), and headless (`QT_QPA_PLATFORM=offscreen`) or X11 GUI execution.
+- **CPU-Only Mode**: When no NVIDIA GPU, CUDA driver, or CuPy installation is available, DISpy automatically falls back to NumPy and PyTorch-CPU across the entire workflow—including HDF5/TDMS/SAC data loading, ambient-noise cross-correlation (`utillis_new_gpu.py`), dispersion imaging (Phase-Shift, F-J, MFJ, and $f\text{-}k$ in `disp_cal.py`), manual and U-Net dispersion picking, and 1D/2D inversion (`ls_inv.py` and `SDI.py`).
 
 ### 3. Load a YAML file and process data
 
