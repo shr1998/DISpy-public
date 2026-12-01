@@ -46,7 +46,9 @@ cd DISpy-public
 ```
 
 With 64-bit CPython 3.10 and a compatible NVIDIA driver and CUDA 12.8
-Toolkit already installed, run in PowerShell:
+Toolkit already installed, run in PowerShell. If you do not have the Toolkit,
+follow the [CUDA Toolkit setup steps](docs/setup/windows-gpu-py310.md#install-cuda-toolkit-128)
+first; neither pip nor the script installs it.
 
 ```powershell
 .\setup-windows.ps1
