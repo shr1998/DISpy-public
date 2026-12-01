@@ -3,7 +3,7 @@
 This Windows x64 configuration passed the clean-environment functional
 check for the SRL revision. The tested host used Python 3.10.18,
 an RTX 5060 Ti with NVIDIA driver
-610.88, CUDA runtime 12.8, CuPy 13.4.1, and PyTorch 2.7.1+cu128. These are
+610.88, CUDA Toolkit 12.8 (`nvcc` 12.8.61), CuPy 13.4.1, and PyTorch 2.7.1+cu128. These are
 reference versions, not minimum requirements. Keep the CUDA 12.8 toolkit
 available for the CuPy and Numba CUDA paths in this configuration.
 
@@ -30,6 +30,31 @@ and [PyTorch wheel matrix](https://pytorch.org/get-started/previous-versions/)
 before selecting a different combination. Other combinations have not
 been verified for this DISpy release.
 
+## Install CUDA Toolkit 12.8
+
+The NVIDIA driver, the system Toolkit, and the Python packages are separate.
+Even if `nvidia-smi` works or you already installed a PyTorch CUDA wheel,
+you may still need the Toolkit for the CuPy and Numba paths used by DISpy.
+
+1. If `nvidia-smi` cannot find the GPU, check its model in Windows Device
+   Manager and install a compatible [NVIDIA driver](https://www.nvidia.com/Download/index.aspx).
+2. If Toolkit 12.8 is missing, use the
+   [NVIDIA CUDA Toolkit 12.8 download](https://developer.nvidia.com/cuda-12-8-0-download-archive).
+   Select **Windows**, **x86_64**, and your Windows version, then run the
+   NVIDIA installer. See the [NVIDIA Windows installation guide](https://docs.nvidia.com/cuda/archive/12.8.0/cuda-installation-guide-microsoft-windows/index.html)
+   for platform requirements and installation details.
+3. Open a new PowerShell window. Run `nvcc --version` and confirm that it
+   reports `release 12.8`. If another Toolkit is selected, point
+   `CUDA_PATH` and `PATH` to the installed 12.8 Toolkit for this session:
+
+   ```powershell
+   $env:CUDA_PATH = "$env:ProgramFiles\NVIDIA GPU Computing Toolkit\CUDA\v12.8"
+   $env:PATH = "$env:CUDA_PATH\bin;$env:PATH"
+   nvcc --version
+   ```
+
+   If you installed it in a custom location, use that directory instead.
+
 ## Get the reproducibility version
 
 In PowerShell, clone the tested branch and enter the repository:
@@ -54,12 +79,13 @@ From that directory, with 64-bit CPython 3.10 available in PowerShell:
 
 If the installer cannot find the right Python, pass its executable with
 `-Python 'C:/path/to/python.exe'`. The script checks the GPU and Toolkit,
-installs dependencies into a new environment, runs small CUDA operations
-and regression tests, and does not install or change system drivers or
-the Toolkit. The first installation downloads a PyTorch wheel of about
-3.3 GB, in addition to the other packages. If the destination already exists, use `-EnvironmentPath`
-to choose another. The CI-only `-SkipGpuCheck` switch skips hardware checks;
-it does not make DISpy a CPU-only installation.
+installs dependencies into a new environment, checks CUDA execution in
+PyTorch and device transfers in CuPy, and runs regression tests. It does
+not install or change system drivers or the Toolkit. The first installation
+downloads a PyTorch wheel of about 3.3 GB, in addition to the other packages.
+If the destination already exists, use `-EnvironmentPath` to choose another.
+The CI-only `-SkipGpuCheck` switch skips hardware checks; it does not make
+DISpy a CPU-only installation.
 
 If Windows blocks the script because it came from a downloaded ZIP,
 review it and run `Unblock-File -LiteralPath .\setup-windows.ps1`
