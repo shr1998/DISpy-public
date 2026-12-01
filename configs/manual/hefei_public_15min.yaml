@@ -1,6 +1,9 @@
 # Mendeley Data v1, first 900 s block. The deposited data are already at 100 Hz.
 # Read columns 220..341 (absolute channels 620..741). The 240 m aperture
 # uses channels 620..740; the last input column satisfies the CCF source bound.
+# Rates and frequency bounds: Hz. Durations and lag range: s.
+# dr: m. c_range and step: channels. Channel ranges and bounds: indices.
+# smooth_N: FFT bins.
 cc:
   datatype: H5
   data_path: ../../data/DISpy_DAS_20220325_0000_0015.h5
@@ -29,6 +32,8 @@ cc:
   STA: false
   outputdir: ../../output/hefei-public-15min
 
+# Phase velocities and dv: m/s. fmin and fmax: Hz. dt, cc_len and time_range: s.
+# dr: m. c_range and step: channels. range: source channel indices.
 disp:
   range: [0, 10]
   method: Phaseshift
