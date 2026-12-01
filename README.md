@@ -4,6 +4,70 @@ DISpy is a PyQt5 desktop application for ambient-noise cross-correlation, surfac
 
 Reference data: [Mendeley Data](https://doi.org/10.17632/6stx9wytt9.1).
 
+## Quick Start on a New Windows PC
+
+### 1. Prepare the system
+
+The tested profile requires **Windows x64, 64-bit CPython 3.10, a compatible
+NVIDIA GPU and driver, and CUDA Toolkit 12.8**. Check your GPU against the
+[compatibility guide](docs/setup/windows-gpu-py310.md#check-gpu-and-cuda-compatibility)
+and follow the [Toolkit setup steps](docs/setup/windows-gpu-py310.md#install-cuda-toolkit-128)
+if it is not installed. The installer does not install the driver or Toolkit.
+
+```powershell
+nvidia-smi
+nvcc --version
+```
+
+`nvidia-smi` should list your GPU; `nvcc` should report `release 12.8`.
+The CUDA version shown by `nvidia-smi` is not the installed Toolkit version.
+CPU-only and Linux setups are not covered by this release profile.
+
+### 2. Install and launch DISpy
+
+[Download and extract the release branch ZIP](https://github.com/shr1998/DISpy-public/archive/refs/heads/srl-reproducibility.zip)
+or clone it with Git:
+
+```powershell
+git clone --branch srl-reproducibility https://github.com/shr1998/DISpy-public.git
+cd DISpy-public
+```
+
+In PowerShell, from the folder containing `main.py`, run:
+
+```powershell
+.\setup-windows.ps1
+```
+
+The script creates `.venv`, installs the Python dependencies, and runs
+self-checks. Allow for an initial PyTorch download of about 3.3 GB. Once
+the script prints `Setup passed`, launch the app:
+
+```powershell
+.\.venv\Scripts\python.exe main.py
+```
+
+See the [Windows installation guide](docs/setup/windows-gpu-py310.md) for
+manual installation and troubleshooting.
+
+### 3. Load a YAML file and process data
+
+Copy [`example.yaml`](example.yaml) and set the HDF5 path, file duration,
+raw and working sample rates, channel spacing, and channel range for your
+data. Relative HDF5 input paths are resolved from the YAML file's directory.
+
+1. Click **Browse** to select the YAML, then **Paraload** to apply it.
+2. Click **Run CC** to calculate cross-correlation, or **cc_load** to open existing results.
+3. In the dispersion panel, click **Para load**, then **Run DISP**.
+4. Pick the dispersion curve, run inversion, and save the results. Manual
+   picking needs no model weights; [automatic picking](#automatic-picking)
+   requires a compatible U-Net checkpoint.
+
+See the [parameter-file guide](docs/setup/windows-gpu-py310.md#run-from-a-parameter-file)
+for input details or the
+[Hefei field-data check](docs/setup/windows-gpu-py310.md#verified-field-data-check)
+for an end-to-end example.
+
 ## Features
 
 - Cross-correlation data loading and visualization
@@ -35,55 +99,6 @@ setup-windows.ps1           Windows environment setup and self-check
 requirements.txt            Windows x64 / Python 3.10 / CUDA 12.8 dependencies
 DISpy.spec                  PyInstaller build spec
 ```
-
-## Installation
-
-For the SRL reproducibility version, clone the `srl-reproducibility` branch:
-
-```powershell
-git clone --branch srl-reproducibility https://github.com/shr1998/DISpy-public.git
-cd DISpy-public
-```
-
-With 64-bit CPython 3.10 and a compatible NVIDIA driver and CUDA 12.8
-Toolkit already installed, run in PowerShell. If you do not have the Toolkit,
-follow the [CUDA Toolkit setup steps](docs/setup/windows-gpu-py310.md#install-cuda-toolkit-128)
-first; neither pip nor the script installs it.
-
-```powershell
-.\setup-windows.ps1
-```
-
-The installer creates `.venv`, installs the root `requirements.txt`, and
-runs smoke checks. See the [Windows installation guide](docs/setup/windows-gpu-py310.md)
-to check GPU compatibility or install the Python dependencies manually.
-Do not pick a CUDA version based only on the version reported by
-`nvidia-smi`. CPU-only and Linux installations are not covered.
-
-The Windows CI job checks installation and regressions on a hosted VM without
-an NVIDIA GPU. Use the field-data check in the installation guide on a
-separate GPU-equipped computer to verify the actual processing chain.
-
-## Run
-
-```powershell
-.\.venv\Scripts\python.exe main.py
-```
-
-The included [`example.yaml`](example.yaml) is a template, not a dataset.
-Make a copy and update it for your data. Relative HDF5 input paths are
-resolved from the YAML file's directory. See the
-[parameter-file steps](docs/setup/windows-gpu-py310.md#run-from-a-parameter-file)
-in the guide for the settings to check before processing.
-
-1. Select the YAML with **Browse**, then click **Paraload** to apply it.
-2. Use **Run CC** to calculate cross-correlation, or **cc_load** to open existing results.
-3. Load the dispersion settings with **Para load**, then use **Run DISP** or open existing dispersion images.
-4. Pick the dispersion curve and run inversion. Manual picking does not need U-Net weights.
-5. Save the picked curves and inversion results.
-
-For an end-to-end test with the Hefei sample, see the
-[field-data check](docs/setup/windows-gpu-py310.md#verified-field-data-check).
 
 ## Parameter File
 
@@ -153,6 +168,9 @@ pyi_dist/DISpy/
 
 ## Notes
 
+- Windows CI checks installation and regressions on a hosted VM without
+  an NVIDIA GPU. Run the field-data check on a GPU-equipped computer to
+  verify the actual processing chain.
 - Large datasets, model weights, and generated results are not recommended for Git tracking.
 - TDMS files are read through the `nptdms` dependency; no separate TDMS reader source is bundled.
 - Some workflows require CUDA, CuPy, and a compatible NVIDIA driver.
