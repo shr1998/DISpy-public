@@ -31,8 +31,8 @@ dispersion_params.py        Parameter precedence and metadata handling
 h5_auto.py                  HDF5 structure and parameter discovery
 models/                     Local automatic-picking model directory
 example.yaml                Example parameter file
-packaging/requirements-win-gpu-py310.txt
-                            Tested Windows GPU dependencies (see guide for PyTorch)
+setup-windows.ps1           Windows environment setup and self-check
+requirements.txt            Windows x64 / Python 3.10 / CUDA 12.8 dependencies
 DISpy.spec                  PyInstaller build spec
 ```
 
@@ -45,10 +45,18 @@ git clone --branch srl-reproducibility https://github.com/shr1998/DISpy-public.g
 cd DISpy-public
 ```
 
-Then follow the [tested Windows x64 / Python 3.10 installation guide](docs/setup/windows-gpu-py310.md)
-for an NVIDIA GPU with the CUDA 12.8 toolkit. Do not install the legacy
-root `requirements.txt` in this environment. CPU-only and Linux installations
-are not covered by this guide.
+With 64-bit CPython 3.10 and a compatible NVIDIA driver and CUDA 12.8
+Toolkit already installed, run in PowerShell:
+
+```powershell
+.\setup-windows.ps1
+```
+
+The installer creates `.venv`, installs the root `requirements.txt`, and
+runs smoke checks. See the [Windows installation guide](docs/setup/windows-gpu-py310.md)
+to check GPU compatibility or install the Python dependencies manually.
+Do not pick a CUDA version based only on the version reported by
+`nvidia-smi`. CPU-only and Linux installations are not covered.
 
 The Windows CI job checks installation and regressions on a hosted VM without
 an NVIDIA GPU. Use the field-data check in the installation guide on a
@@ -56,8 +64,8 @@ separate GPU-equipped computer to verify the actual processing chain.
 
 ## Run
 
-```bash
-python main.py
+```powershell
+.\.venv\Scripts\python.exe main.py
 ```
 
 The included [`example.yaml`](example.yaml) is a template, not a dataset.
@@ -129,7 +137,7 @@ These points are passed back to the main workflow and can be saved, edited, or u
 
 ## Build EXE
 
-On Windows, use PyInstaller:
+On Windows, install PyInstaller separately in the build environment, then run:
 
 ```bash
 pyinstaller DISpy.spec --distpath pyi_dist --workpath pyi_build

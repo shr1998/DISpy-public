@@ -1,4 +1,4 @@
-# Windows x64 / Python 3.10. See docs/setup/windows-gpu-py310.md for PyTorch.
+# Windows x64 / Python 3.10. Install via the root requirements.txt to include PyTorch.
 cryptography==45.0.4
 cupy-cuda12x==13.4.1
 disba==0.4.0

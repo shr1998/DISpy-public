@@ -7,6 +7,29 @@ an RTX 5060 Ti with NVIDIA driver
 reference versions, not minimum requirements. Keep the CUDA 12.8 toolkit
 available for the CuPy and Numba CUDA paths in this configuration.
 
+## Check GPU and CUDA compatibility
+
+Check your GPU model first. The GPU architecture, NVIDIA driver, CUDA
+Toolkit, and CUDA-enabled PyTorch wheel must work together. This repository
+provides one tested installation profile: **CUDA Toolkit 12.8** with
+**PyTorch 2.7.1+cu128** on Windows x64. It does not select a different
+profile automatically for older or newer GPUs.
+
+```powershell
+nvidia-smi --query-gpu=name,driver_version --format=csv
+nvcc --version
+```
+
+The `CUDA Version` shown in the standard `nvidia-smi` output describes
+driver support, not which Toolkit you installed. Use `nvcc --version`
+and, when multiple toolkits are installed, check that `CUDA_PATH` points
+to the intended 12.8 installation. Consult the
+[NVIDIA CUDA GPU list](https://developer.nvidia.com/cuda-gpus),
+[CUDA 12.8 release notes](https://docs.nvidia.com/cuda/archive/12.8.0/cuda-toolkit-release-notes/index.html),
+and [PyTorch wheel matrix](https://pytorch.org/get-started/previous-versions/)
+before selecting a different combination. Other combinations have not
+been verified for this DISpy release.
+
 ## Get the reproducibility version
 
 In PowerShell, clone the tested branch and enter the repository:
@@ -22,23 +45,39 @@ containing `main.py`.
 
 ## Install and verify
 
-From that directory, with Conda available in PowerShell:
+From that directory, with 64-bit CPython 3.10 available in PowerShell:
 
 ```powershell
-conda create -n dispy-srl python=3.10 pip
-conda activate dispy-srl
-python -m pip install --upgrade "pip==26.3"
-python -m pip install --only-binary=:all: -r packaging/requirements-win-gpu-py310.txt
-python -m pip install --only-binary=:all: "https://download.pytorch.org/whl/cu128/torch-2.7.1%2Bcu128-cp310-cp310-win_amd64.whl" "https://download.pytorch.org/whl/cu128/torchvision-0.22.1%2Bcu128-cp310-cp310-win_amd64.whl"
-python -m pip check
-python -c "import cupy, torch; print(cupy.asarray([1, 2, 3]).get(), torch.cuda.is_available())"
-python -m unittest -v test_h5_auto test_gui_input test_dispersion_params test_dispersion_centerline test_dispersion_methods
-python main.py
+.\setup-windows.ps1
+.\.venv\Scripts\python.exe main.py
 ```
 
-Do not install the legacy root requirements alongside this configuration.
-The full GUI imports CUDA dependencies at startup; this guide does not
-claim a CPU-only or Linux release.
+If the installer cannot find the right Python, pass its executable with
+`-Python 'C:/path/to/python.exe'`. The script checks the GPU and Toolkit,
+installs dependencies into a new environment, runs small CUDA operations
+and regression tests, and does not install or change system drivers or
+the Toolkit. The first installation downloads a PyTorch wheel of about
+3.3 GB, in addition to the other packages. If the destination already exists, use `-EnvironmentPath`
+to choose another. The CI-only `-SkipGpuCheck` switch skips hardware checks;
+it does not make DISpy a CPU-only installation.
+
+If Windows blocks the script because it came from a downloaded ZIP,
+review it and run `Unblock-File -LiteralPath .\setup-windows.ps1`
+before retrying, provided your organization's policy allows it.
+
+For a manual installation, use a fresh, active Windows x64 Python 3.10
+environment:
+
+```powershell
+python -m pip install --upgrade "pip==26.3"
+python -m pip install -r requirements.txt
+python -m pip check
+```
+
+The root requirements include the CUDA 12.8 PyTorch and TorchVision wheels.
+This command installs Python packages only; it does not check GPU
+compatibility or install the driver, Toolkit, data, or model weights.
+Do not use the [historical requirements](../../packaging/legacy/requirements.txt).
 
 ## Run from a parameter file
 
@@ -100,7 +139,7 @@ for the expected checkpoint; the manual workflow does not require it.
 The script uses the [Hefei smoke-test configuration](../../configs/manual/shuju_end_to_end_smoke.yaml).
 
 ```powershell
-python tools/manual_tests/run_shuju_end_to_end.py --data-file "path/to/HFtel-gl4-8km-2m-2k-200_UTC_202203250000.h5" --weights "path/to/unet1.pth" --report-dir "output/hefei-verification"
+.\.venv\Scripts\python.exe tools/manual_tests/run_shuju_end_to_end.py --data-file "path/to/HFtel-gl4-8km-2m-2k-200_UTC_202203250000.h5" --weights "path/to/unet1.pth" --report-dir "output/hefei-verification"
 ```
 
 The local check used the 2022-03-25 00:00–00:01 UTC file, read
