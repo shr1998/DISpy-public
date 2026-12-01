@@ -2,7 +2,8 @@
 
 DISpy is a PyQt5 desktop application for ambient-noise cross-correlation, surface-wave dispersion imaging, automatic dispersion picking, and shear-wave velocity inversion. The software is designed for DAS / dense-array surface-wave processing workflows and supports GPU acceleration for several computation steps.
 
-Reference data can be found at the following address：doi: 10.17632/6stx9wytt9.1
+Reference data: [Mendeley Data](https://doi.org/10.17632/6stx9wytt9.1).
+
 ## Features
 
 - Cross-correlation data loading and visualization
@@ -30,15 +31,24 @@ dispersion_params.py        Parameter precedence and metadata handling
 h5_auto.py                  HDF5 structure and parameter discovery
 models/                     Local automatic-picking model directory
 example.yaml                Example parameter file
-requirements.txt            Direct Python dependencies
+packaging/requirements-win-gpu-py310.txt
+                            Tested Windows GPU dependencies (see guide for PyTorch)
 DISpy.spec                  PyInstaller build spec
 ```
 
 ## Installation
 
-Use the [tested Windows x64 / Python 3.10 installation](docs/setup/windows-gpu-py310.md)
-for NVIDIA GPUs with the CUDA 12.8 toolkit. The root `requirements.txt` is
-legacy; do not install it in the new environment.
+For the SRL reproducibility version, clone the `srl-reproducibility` branch:
+
+```powershell
+git clone --branch srl-reproducibility https://github.com/shr1998/DISpy-public.git
+cd DISpy-public
+```
+
+Then follow the [tested Windows x64 / Python 3.10 installation guide](docs/setup/windows-gpu-py310.md)
+for an NVIDIA GPU with the CUDA 12.8 toolkit. Do not install the legacy
+root `requirements.txt` in this environment. CPU-only and Linux installations
+are not covered by this guide.
 
 The Windows CI job checks installation and regressions on a hosted VM without
 an NVIDIA GPU. Use the field-data check in the installation guide on a
@@ -50,15 +60,20 @@ separate GPU-equipped computer to verify the actual processing chain.
 python main.py
 ```
 
-The included `example.yaml` uses project-relative `./data` and `./output`
-directories. Update it for your data, load it in DISpy, then follow the GUI
-workflow:
+The included [`example.yaml`](example.yaml) is a template, not a dataset.
+Make a copy and update it for your data. Relative HDF5 input paths are
+resolved from the YAML file's directory. See the
+[parameter-file steps](docs/setup/windows-gpu-py310.md#run-from-a-parameter-file)
+in the guide for the settings to check before processing.
 
-1. Load or calculate cross-correlation data.
-2. Generate / load dispersion images.
-3. Use automatic picking or manually edit dispersion points.
-4. Open the inversion window and run inversion.
-5. Save picked curves and inversion results.
+1. Select the YAML with **Browse**, then click **Paraload** to apply it.
+2. Use **Run CC** to calculate cross-correlation, or **cc_load** to open existing results.
+3. Load the dispersion settings with **Para load**, then use **Run DISP** or open existing dispersion images.
+4. Pick the dispersion curve and run inversion. Manual picking does not need U-Net weights.
+5. Save the picked curves and inversion results.
+
+For an end-to-end test with the Hefei sample, see the
+[field-data check](docs/setup/windows-gpu-py310.md#verified-field-data-check).
 
 ## Parameter File
 

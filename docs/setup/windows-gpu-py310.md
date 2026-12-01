@@ -7,7 +7,22 @@ an RTX 5060 Ti with NVIDIA driver
 reference versions, not minimum requirements. Keep the CUDA 12.8 toolkit
 available for the CuPy and Numba CUDA paths in this configuration.
 
-From the repository root in PowerShell:
+## Get the reproducibility version
+
+In PowerShell, clone the tested branch and enter the repository:
+
+```powershell
+git clone --branch srl-reproducibility https://github.com/shr1998/DISpy-public.git
+cd DISpy-public
+```
+
+Alternatively, select `srl-reproducibility` on the GitHub branch menu and
+use **Code > Download ZIP**. Extract it and open PowerShell in the folder
+containing `main.py`.
+
+## Install and verify
+
+From that directory, with Conda available in PowerShell:
 
 ```powershell
 conda create -n dispy-srl python=3.10 pip
@@ -24,6 +39,21 @@ python main.py
 Do not install the legacy root requirements alongside this configuration.
 The full GUI imports CUDA dependencies at startup; this guide does not
 claim a CPU-only or Linux release.
+
+## Run from a parameter file
+
+1. Copy [`example.yaml`](../../example.yaml) and set `cc.data_path` to your
+   HDF5 file or data directory. For a directory of files, set
+   `cc.files_jug: mul` and `cc.shape` to the filename pattern. Use forward
+   slashes in Windows paths in YAML, for example `D:/data/recording.h5`.
+2. Before running, verify the file duration (`cc.time_len`), waveform and
+   working sample rates (`cc.samplerate`, `cc.samplerate_in_use`), channel
+   spacing (`cc.dr`), channel range, and correlation window settings.
+   The template's values are examples, not defaults for every dataset.
+3. In the GUI, select the YAML using **Browse** and click **Paraload**.
+   Loading applies the settings; click **Run CC** to start processing.
+   Use **Para load** in the dispersion panel to apply its own settings
+   before clicking **Run DISP**.
 
 ## HDF5 and units
 
@@ -67,6 +97,7 @@ sample and the matching U-Net weights. The research data are referenced
 at [Mendeley Data](https://doi.org/10.17632/6stx9wytt9.1). Git does not
 bundle the sample or the checkpoint. See [models/README.md](../../models/README.md)
 for the expected checkpoint; the manual workflow does not require it.
+The script uses the [Hefei smoke-test configuration](../../configs/manual/shuju_end_to_end_smoke.yaml).
 
 ```powershell
 python tools/manual_tests/run_shuju_end_to_end.py --data-file "path/to/HFtel-gl4-8km-2m-2k-200_UTC_202203250000.h5" --weights "path/to/unet1.pth" --report-dir "output/hefei-verification"
@@ -77,7 +108,8 @@ The local check used the 2022-03-25 00:00–00:01 UTC file, read
 It verified saved NCF readback, four dispersion methods, CUDA U-Net
 picking, inversion fed with the resulting picks, CSV outputs, and
 opening the three Qt windows offscreen. The JSON report identifies the
-interpreter and records every stage. The local clean virtual environment
+interpreter and records every stage. With the command above, find it at
+`output/hefei-verification/smoke_report.json`. The local clean virtual environment
 excluded system and user site packages, and the old Conda paths were
 removed from the test process's PATH.
 
