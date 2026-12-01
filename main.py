@@ -37,7 +37,7 @@ yaml = YAML()
 from PyQt5.QtGui import QPixmap, QColor, QPainter
 from PyQt5.QtWidgets import QApplication, QMainWindow, QTableWidgetItem, QFileDialog, QMessageBox, QGraphicsScene, \
     QWidget, QVBoxLayout, QLabel, \
-    QSizePolicy, QPushButton, QTextEdit, QHBoxLayout, QComboBox, QCheckBox
+    QSizePolicy, QPushButton, QTextEdit, QHBoxLayout, QComboBox, QCheckBox, QHeaderView
 from PyQt5.QtCore import Qt, QThread, pyqtSignal, QTimer, QObject, QRunnable, QThreadPool
 import io
 import disp_cal
@@ -58,12 +58,36 @@ from dispersion_centerline import (
 )
 from dispersion_params import CC_DATA_PARAMETER_KEYS, resolve_dispersion_params
 from h5_auto import resolve_h5_config_paths, resolve_h5_files
+from parameter_units import PARAMETER_UNITS
 
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 
 PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_CONFIG_PATH = os.path.join(PROJECT_ROOT, "example.yaml")
 DEFAULT_MODEL_PATH = os.path.join(PROJECT_ROOT, "models", "unet1.pth")
+
+
+def _fill_parameter_table(table, params, section, key_label="Key"):
+    previous = table.blockSignals(True)
+    try:
+        table.clearContents()
+        table.setColumnCount(3)
+        table.setRowCount(len(params))
+        table.setHorizontalHeaderLabels([key_label, "Value", "Unit"])
+        for row, (key, value) in enumerate(params.items()):
+            unit = PARAMETER_UNITS[section].get(key, "")
+            for column, text in enumerate((str(key), str(value), unit)):
+                item = QTableWidgetItem(text)
+                if column != 1:
+                    item.setFlags(item.flags() & ~Qt.ItemIsEditable)
+                table.setItem(row, column, item)
+        header = table.horizontalHeader()
+        header.setStretchLastSection(False)
+        header.setSectionResizeMode(0, QHeaderView.Interactive)
+        header.setSectionResizeMode(1, QHeaderView.Stretch)
+        header.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+    finally:
+        table.blockSignals(previous)
 
 
 def _snapshot_path(filename):
@@ -2337,6 +2361,7 @@ class inv_Window(QMainWindow, inv_w):
             layer_defs = self._make_empty_layer_definitions(init_model_depth)
         self.callback = callback
         self.inv_para.clicked.connect(self.para_load)
+        self.paramshow.itemChanged.connect(self.on_param_changed)
         self.layer_definitions = layer_defs
         self.d = np.asarray([float(layer['d'][0]) for layer in layer_defs], dtype=float)
         self.channel_name = list(self.disp_temp_all.keys())
@@ -2583,25 +2608,12 @@ class inv_Window(QMainWindow, inv_w):
         """
         加载参数到 QTableWidget，并绑定修改更新
         """
-        # self.save_snapshot()
-        self.paramshow.blockSignals(True)  # 阻止信号，防止加载时触发 itemChanged
-
-        self.paramshow.setRowCount(len(self.params))
-        self.paramshow.setColumnCount(2)
-        self.paramshow.setHorizontalHeaderLabels(['Parameter', 'Value'])
-
-        for row, (key, value) in enumerate(self.params.items()):
-            key_item = QTableWidgetItem(str(key))
-            key_item.setFlags(key_item.flags() & ~Qt.ItemIsEditable)  # 键不可编辑
-            val_item = QTableWidgetItem(str(value))
-            self.paramshow.setItem(row, 0, key_item)
-            self.paramshow.setItem(row, 1, val_item)
-
-        self.paramshow.blockSignals(False)
-        self.paramshow.itemChanged.connect(self.on_param_changed)
+        _fill_parameter_table(self.paramshow, self.params, "inv_para", "Parameter")
         print("Parameter table loaded")
 
     def on_param_changed(self, item):
+        if item.column() != 1:
+            return
         self.paramshow.blockSignals(True)
         self.save_data()
         self.paramshow.blockSignals(False)
@@ -5392,48 +5404,13 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
     def setup_signals(self):
         self.paramshow.itemChanged.connect(self.on_item_changed)
+        self.paramshow_disp.itemChanged.connect(self.on_item_changed_disp)
 
     def load_params_to_table(self, params: dict):
-        # 暂时断开信号
-        try:
-            self.paramshow.itemChanged.disconnect(self.on_item_changed)
-        except:
-            pass
-
-        self.paramshow.clear()
-        self.paramshow.setRowCount(len(params))
-        self.paramshow.setColumnCount(2)
-        self.paramshow.setHorizontalHeaderLabels(["Key", "Value"])
-
-        for row, (k, v) in enumerate(params.items()):
-            key_item = QTableWidgetItem(str(k))
-            val_item = QTableWidgetItem(str(v))
-            self.paramshow.setItem(row, 0, key_item)
-            self.paramshow.setItem(row, 1, val_item)
-
-        # 恢复信号
-        self.paramshow.itemChanged.connect(self.on_item_changed)
+        _fill_parameter_table(self.paramshow, params, "cc")
 
     def load_params_to_table_disp(self, params: dict):
-        # 暂时断开信号
-        try:
-            self.paramshow_disp.itemChanged.disconnect(self.on_item_changed_disp)
-        except:
-            pass
-
-        self.paramshow_disp.clear()
-        self.paramshow_disp.setRowCount(len(params))
-        self.paramshow_disp.setColumnCount(2)
-        self.paramshow_disp.setHorizontalHeaderLabels(["Key", "Value"])
-
-        for row, (k, v) in enumerate(params.items()):
-            key_item = QTableWidgetItem(str(k))
-            val_item = QTableWidgetItem(str(v))
-            self.paramshow_disp.setItem(row, 0, key_item)
-            self.paramshow_disp.setItem(row, 1, val_item)
-
-        # 恢复信号
-        self.paramshow_disp.itemChanged.connect(self.on_item_changed_disp)
+        _fill_parameter_table(self.paramshow_disp, params, "disp")
 
     def load_params(self):
         file_path = self.parampath.text()

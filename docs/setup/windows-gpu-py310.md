@@ -122,6 +122,12 @@ Do not use the [historical requirements](../../packaging/legacy/requirements.txt
 
 ## HDF5 and units
 
+The cross-correlation, dispersion, and inversion parameter tables show a
+read-only **Unit** column. Enter only values, with no appended unit symbols.
+The units are also annotated in [example.yaml](../../example.yaml). Blank
+unit cells apply to flags, names, paths, or parameters without a displayed
+physical unit. The labels do not convert values.
+
 - `cc.data_path` can be an HDF5 file or a directory. In multi-file mode,
   `cc.shape` is the filename pattern inside the directory. Relative
   HDF5 input paths are resolved from the YAML directory in the GUI and
@@ -149,11 +155,15 @@ Do not use the [historical requirements](../../packaging/legacy/requirements.txt
   `python tools/data_processing/inspect_h5_metadata.py path/to/recording.h5`.
 - `cc.time_len` (duration per file), `cc_len`, `time_step`, `time_range`
   and `disp.dt` are in seconds. Frequencies and `disp.df` are in Hz.
-  `dr` is in meters; channel indices, `c_range` and `step` are in channels.
+  `dr` is in meters; `c_range` and `step` are counts in channels, not meters.
+  `b_ch`, `e_ch`, `read_channel_range`, `channel_origin` and `disp.range`
+  are channel indices. `smooth_N` is measured in FFT bins.
 - Dispersion phase velocity, `vmin`, `vmax`, and `dv` are in m/s.
   `inv_para.init_model_depth` is in meters. The inversion layer table
   uses thickness in km, Vs in m/s, and density in g/cm³. The forward
   and Brocher calculations use Vs and Vp in km/s and density in g/cm³.
+  The inversion `fmin` and `fmax` are in Hz, and its `vmin` and `vmax`
+  are in m/s. `vsrange` holds dimensionless multipliers on the initial Vs.
 
 ## Reproduce with public Hefei data
 

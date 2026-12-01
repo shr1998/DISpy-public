@@ -1,4 +1,6 @@
-# Rates and frequency bounds: Hz. Durations: s. Channel spacing: m.
+# Rates and frequency bounds: Hz. Durations and lag range: s.
+# dr: m. c_range and step: channels. Channel ranges and bounds: indices.
+# smooth_N: FFT bins.
 cc:
   datatype: H5
   data_path: ./data
@@ -29,7 +31,8 @@ cc:
   time_range: 5
   STA: false
 
-# Phase velocities and dv: m/s. Frequency grid: Hz. dt: s.
+# Phase velocities and dv: m/s. Frequency grid: Hz. dt, cc_len and time_range: s.
+# dr: m. c_range and step: channels. range: source channel indices.
 disp:
   range: [0, 12]
   fmin: 1.0
@@ -48,7 +51,8 @@ disp:
   method: Phaseshift
   step: 3
 
-# init_model_depth: m. Forward solver velocities: km/s.
+# init_model_depth: m. fmin/fmax: Hz. vmin/vmax: m/s. step: channels.
+# vsrange: dimensionless multipliers. Forward solver velocities: km/s.
 inv_para:
   lr: 0.1
   optimizer: Adam
