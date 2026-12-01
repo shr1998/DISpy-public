@@ -1,20 +1,5 @@
-cupy-cuda12x==13.4.1
-disba==0.4.0
-fastrlock==0.8.3
-h5py==3.8.0
-matplotlib==3.5.3
-numba==0.56.4
-numpy==1.21.6
-nptdms==1.9.0
-obspy==1.3.1
-pandas==1.1.5
-Pillow==9.2.0
-pyproj==3.4.1
-pyinstaller==6.11.1
-pynvml==11.4.1
-PyQt5==5.15.9
-ruamel.yaml==0.18.6
-scipy==1.7.3
-torch==2.7.1
-torchvision==0.22.1
-tqdm==4.64.1
+# Windows x64, CPython 3.10, CUDA 12.8. Preferred entry point: setup-windows.ps1.
+--only-binary=:all:
+-r packaging/requirements-win-gpu-py310.txt
+torch @ https://download.pytorch.org/whl/cu128/torch-2.7.1%2Bcu128-cp310-cp310-win_amd64.whl#sha256=5174f02de8ca14df87c8e333c4c39cf3ce93a323c9d470d690301d110a053b3c
+torchvision @ https://download.pytorch.org/whl/cu128/torchvision-0.22.1%2Bcu128-cp310-cp310-win_amd64.whl
