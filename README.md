@@ -132,9 +132,16 @@ h5_auto.py                  HDF5 structure and parameter discovery
 models/                     Local automatic-picking model directory
 example.yaml                Example parameter file
 setup-windows.ps1           Windows environment setup and self-check
-requirements.txt            Windows x64 / Python 3.10 / CUDA 12.8 dependencies
+requirements.txt            Pinned Windows x64 / Python 3.10 / CUDA 12.8 wheel recipe (used by setup-windows.ps1)
+requirements-cpu.txt        Cross-platform Python 3.10+ CPU-only base dependencies
+requirements-gpu-cu12.txt   Cross-platform CUDA 12.x GPU add-on (CuPy 13.x)
+environment.yml             Validated Conda environment (CPU-only + GUI + PyTorch CPU)
+environment-gpu-cu12.yml    Validated Conda environment (CUDA 12.x GPU + GUI + CuPy + PyTorch cu128)
+Dockerfile                  Reproducible Linux x64 container (CPU-only headless or CUDA 12.x)
 DISpy.spec                  PyInstaller build spec
 ```
+
+> **Which dependency file should I use?** Use `setup-windows.ps1` (which installs `requirements.txt`) on Windows x64 with CUDA 12.8; for Conda or cross-platform CPU-only/Linux setups, use `environment.yml`, `environment-gpu-cu12.yml`, or `Dockerfile` instead of running `pip install -r requirements.txt` directly.
 
 ## Parameter File
 

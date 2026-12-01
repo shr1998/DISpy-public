@@ -103,7 +103,6 @@ python -m pip check
 The root requirements include the CUDA 12.8 PyTorch and TorchVision wheels.
 This command installs Python packages only; it does not check GPU
 compatibility or install the driver, Toolkit, data, or model weights.
-Do not use the [historical requirements](../../packaging/legacy/requirements.txt).
 
 ## Run from a parameter file
 
@@ -204,31 +203,3 @@ No U-Net checkpoint, proprietary source, or original 200 Hz waveform is
 needed. This verifies the public HDF5-to-dispersion chain under the Windows
 GPU installation profile. It does not reproduce the full-day section,
 verify inversion, or benchmark GPU speed.
-
-## Original one-minute field-data check
-
-From the same environment, supply the original one-minute Hefei HDF5
-sample and the matching U-Net weights. The research data are referenced
-at [Mendeley Data](https://doi.org/10.17632/6stx9wytt9.1). Git does not
-bundle the sample or the checkpoint. See [models/README.md](../../models/README.md)
-for the expected checkpoint; the manual workflow does not require it.
-The script uses the [Hefei smoke-test configuration](../../configs/manual/shuju_end_to_end_smoke.yaml).
-
-```powershell
-.\.venv\Scripts\python.exe tools/manual_tests/run_shuju_end_to_end.py --data-file "path/to/HFtel-gl4-8km-2m-2k-200_UTC_202203250000.h5" --weights "path/to/unet1.pth" --report-dir "output/hefei-verification"
-```
-
-The local check used the 2022-03-25 00:00–00:01 UTC file, read
-401 channels at 200 Hz, and processed a 16-channel subset at 100 Hz.
-It verified saved NCF readback, four dispersion methods, CUDA U-Net
-picking, inversion fed with the resulting picks, CSV outputs, and
-opening the three Qt windows offscreen. The JSON report identifies the
-interpreter and records every stage. With the command above, find it at
-`output/hefei-verification/smoke_report.json`. The local clean virtual environment
-excluded system and user site packages, and the old Conda paths were
-removed from the test process's PATH.
-
-This is a functional check, not the paper benchmark or a validation of
-the picked mode or the inverted model. The RTX 5060 Ti run used the
-application's NumPy cross-correlation compatibility backend; it does not
-verify native CuPy cross-correlation performance on this card.
