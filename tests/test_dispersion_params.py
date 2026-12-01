@@ -1,6 +1,6 @@
 import unittest
 
-from dispersion_params import resolve_dispersion_params
+from dispy.dispersion_params import resolve_dispersion_params
 
 
 class DispersionParameterPriorityTests(unittest.TestCase):

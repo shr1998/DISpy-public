@@ -2,7 +2,7 @@ import unittest
 
 import numpy as np
 
-import disp_cal
+from dispy import disp_cal
 
 
 class DispersionMethodTests(unittest.TestCase):

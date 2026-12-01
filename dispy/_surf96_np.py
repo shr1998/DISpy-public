@@ -21,7 +21,7 @@ The code has been adapted and optimized for Numba.
     NumPy adaptation for forward calculation and inversion.
 """
 import numpy as np
-from _surf96 import surf96
+from ._surf96 import surf96
 
 try:
     import torch  # type: ignore
@@ -29,7 +29,7 @@ except ImportError:
     torch = None
 
 try:
-    from utillis_new_gpu import numpy2tensor as _numpy2tensor
+    from .utillis_new_gpu import numpy2tensor as _numpy2tensor
 except Exception:
     _numpy2tensor = None
 

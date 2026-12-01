@@ -60,12 +60,12 @@ Both Conda environments below have been created from scratch and validated in cl
 # 1) CPU-only + PyQt5 GUI + CLI (no NVIDIA GPU / CUDA required; includes PyTorch CPU):
 conda env create -f environment.yml
 conda activate dispy-py310
-python -m unittest discover -s . -p "test_*.py" -v
+python -m unittest discover -s tests -v
 
 # 2) CUDA 12.x GPU + PyQt5 GUI + CLI (CuPy 13.x + PyTorch 2.7.1+cu128):
 conda env create -f environment-gpu-cu12.yml
 conda activate dispy-py310-cu12
-python -m unittest discover -s . -p "test_*.py" -v
+python -m unittest discover -s tests -v
 ```
 
 #### Option C: Reproducible Docker image (Linux x64, CPU-Only / Headless or CUDA 12.x)
@@ -73,7 +73,7 @@ python -m unittest discover -s . -p "test_*.py" -v
 ```bash
 # CPU-only / headless image (runs unit tests at build time):
 docker build -t dispy:cpu .
-docker run --rm -e QT_QPA_PLATFORM=offscreen dispy:cpu python -m unittest discover -s /app -p "test_*.py" -v
+docker run --rm -e QT_QPA_PLATFORM=offscreen dispy:cpu python -m unittest discover -s /app/tests -v
 
 # Optional CUDA 12.x runtime base image:
 docker build --build-arg BASE_IMAGE=nvidia/cuda:12.4.1-runtime-ubuntu22.04 -t dispy:cu12 .
@@ -83,7 +83,7 @@ docker build --build-arg BASE_IMAGE=nvidia/cuda:12.4.1-runtime-ubuntu22.04 -t di
 
 - **Windows 10/11 x64**: Full PyQt5 desktop GUI, CLI workflows, CUDA 12.x GPU acceleration (primary tested desktop platform: Python 3.10, CUDA 12.8 runtime/toolkit, NVIDIA Driver `>=527.41`, tested with Driver `610.88` on RTX 5060 Ti), and automatic CPU-only fallback.
 - **Linux x64** (native Conda or Docker via `Dockerfile`): Full CLI workflows, unit tests, CUDA 12.x GPU workflows (`>=525.60` driver), and headless (`QT_QPA_PLATFORM=offscreen`) or X11 GUI execution.
-- **CPU-Only Mode**: When no NVIDIA GPU, CUDA driver, or CuPy installation is available, DISpy automatically falls back to NumPy and PyTorch-CPU across the entire workflow—including HDF5/TDMS/SAC data loading, ambient-noise cross-correlation (`utillis_new_gpu.py`), dispersion imaging (Phase-Shift, F-J, MFJ, and $f\text{-}k$ in `disp_cal.py`), manual and U-Net dispersion picking, and 1D/2D inversion (`ls_inv.py` and `SDI.py`).
+- **CPU-Only Mode**: When no NVIDIA GPU, CUDA driver, or CuPy installation is available, DISpy automatically falls back to NumPy and PyTorch-CPU across the entire workflow—including HDF5/TDMS/SAC data loading, ambient-noise cross-correlation (`dispy/utillis_new_gpu.py`), dispersion imaging (Phase-Shift, F-J, MFJ, and $f\text{-}k$ in `dispy/disp_cal.py`), manual and U-Net dispersion picking, and 1D/2D inversion (`dispy/ls_inv.py` and `dispy/SDI.py`).
 
 ### 3. Load a YAML file and process data
 
@@ -118,27 +118,16 @@ without U-Net weights.
 ## Project Structure
 
 ```text
-main.py                     Main PyQt5 application entry
-main_window.py              Main UI module
-pick_window.py              Automatic picking window UI module
-inv_window.py               Inversion window UI module
-utillis_new_gpu.py          GPU correlation and data-processing routines
-disp_cal.py                 Dispersion calculation routines
-SDI.py / ls_inv.py          Inversion-related algorithms
-unet.py                     UNet model definition
-dispersion_centerline.py    Centerline extraction for picked energy bands
-dispersion_params.py        Parameter precedence and metadata handling
-h5_auto.py                  HDF5 structure and parameter discovery
-models/                     Local automatic-picking model directory
+dispy/                      GUI, data loading, cross-correlation, dispersion, and inversion
+tests/                      Automated regression tests
+tools/                      Data inspection and reproducibility scripts
+configs/                    Reproducible example configurations
+docs/                       Installation and user guides
+models/                     Automatic-picking model instructions and local weights
+packaging/windows/          Windows executable build spec and PyInstaller hook
+main.py                     GUI launcher: python main.py
 example.yaml                Example parameter file
-setup-windows.ps1           Windows environment setup and self-check
-requirements.txt            Pinned Windows x64 / Python 3.10 / CUDA 12.8 wheel recipe (used by setup-windows.ps1)
-requirements-cpu.txt        Cross-platform Python 3.10+ CPU-only base dependencies
-requirements-gpu-cu12.txt   Cross-platform CUDA 12.x GPU add-on (CuPy 13.x)
-environment.yml             Validated Conda environment (CPU-only + GUI + PyTorch CPU)
-environment-gpu-cu12.yml    Validated Conda environment (CUDA 12.x GPU + GUI + CuPy + PyTorch cu128)
-Dockerfile                  Reproducible Linux x64 container (CPU-only headless or CUDA 12.x)
-DISpy.spec                  PyInstaller build spec
+setup-windows.ps1            Windows environment setup and self-check
 ```
 
 > **Which dependency file should I use?** Use `setup-windows.ps1` (which installs `requirements.txt`) on Windows x64 with CUDA 12.8; for Conda or cross-platform CPU-only/Linux setups, use `environment.yml`, `environment-gpu-cu12.yml`, or `Dockerfile` instead of running `pip install -r requirements.txt` directly.
@@ -179,14 +168,14 @@ models/unet1.pth
 
 Alternatively, select a `.pth` or `.pt` file in the picking window. The
 checkpoint must be a PyTorch `state_dict` compatible with `UNet(6)` in
-`unet.py`. The tested local checkpoint is approximately 151 MB and has this
+[`dispy/unet.py`](dispy/unet.py). The tested local checkpoint is approximately 151 MB and has this
 SHA-256 checksum:
 
 ```text
 DEFC4349BF5374331CAB3ECC069DFE2CD1617B61FBC85290EB35A93B4A787EBE
 ```
 
-After segmentation, `dispersion_centerline.py` extracts the centerline of each
+After segmentation, [`dispy/dispersion_centerline.py`](dispy/dispersion_centerline.py) extracts the centerline of each
 connected energy band and converts it into dispersion points:
 
 ```text
@@ -200,7 +189,7 @@ These points are passed back to the main workflow and can be saved, edited, or u
 On Windows, install PyInstaller separately in the build environment, then run:
 
 ```bash
-pyinstaller DISpy.spec --distpath pyi_dist --workpath pyi_build
+pyinstaller packaging/windows/DISpy.spec --distpath pyi_dist --workpath pyi_build
 ```
 
 The executable will be generated under:

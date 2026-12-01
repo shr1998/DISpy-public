@@ -101,7 +101,7 @@ if (torch.ones(2, device="cuda") + 1).sum().item() != 4 or cp.asarray([1, 2]).ge
     try {
         $env:QT_QPA_PLATFORM = 'offscreen'
         if (-not $oldCache) { $env:NUMBA_CACHE_DIR = Join-Path $environment 'numba-cache' }
-        Invoke-Checked $venvPython @('-s', '-m', 'unittest', '-v', 'test_h5_auto', 'test_gui_input', 'test_dispersion_params', 'test_dispersion_centerline', 'test_dispersion_methods') 'DISpy regression tests'
+        Invoke-Checked $venvPython @('-s', '-m', 'unittest', 'discover', '-s', 'tests', '-v') 'DISpy regression tests'
     } finally {
         [Environment]::SetEnvironmentVariable('QT_QPA_PLATFORM', $oldQt, 'Process')
         [Environment]::SetEnvironmentVariable('NUMBA_CACHE_DIR', $oldCache, 'Process')

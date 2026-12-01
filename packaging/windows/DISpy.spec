@@ -1,12 +1,16 @@
 # -*- mode: python ; coding: utf-8 -*-
 
+from pathlib import Path
+
 from PyInstaller.utils.hooks import collect_data_files, copy_metadata
 
+spec_dir = Path(SPECPATH).resolve()
+project_root = spec_dir.parents[1]
 datas = collect_data_files('obspy') + copy_metadata('obspy')
 
 a = Analysis(
-    ['main.py'],
-    pathex=[],
+    [str(project_root / 'main.py')],
+    pathex=[str(project_root)],
     binaries=[],
     datas=datas,
     hiddenimports=[
@@ -29,7 +33,7 @@ a = Analysis(
         'cupy._core._fusion_optimization',
         'cupy._core._fusion_kernel',
     ],
-    hookspath=['.'],
+    hookspath=[str(spec_dir)],
     hooksconfig={},
     runtime_hooks=[],
     excludes=[],

@@ -4,7 +4,7 @@
 # Usage:
 #   conda env create -f environment.yml
 #   conda activate dispy-py310
-#   python -m unittest discover -s . -p "test_*.py" -v
+#   python -m unittest discover -s tests -v
 #
 # For one-step CUDA 12.x GPU setup, use environment-gpu-cu12.yml instead.
 name: dispy-py310

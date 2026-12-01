@@ -8,7 +8,7 @@ from pathlib import Path
 import h5py
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from h5_auto import find_data_struct, read_h5_params
+from dispy.h5_auto import find_data_struct, read_h5_params
 
 
 def main():

@@ -34,6 +34,6 @@ RUN python -m pip install --no-cache-dir --upgrade pip && \
 COPY . /app
 
 # Verify core imports and unit test suite at build time (headless Qt offscreen)
-RUN python -m unittest discover -s /app -p "test_*.py" -v
+RUN python -m unittest discover -s /app/tests -v
 
 CMD ["python", "main.py"]

@@ -14,8 +14,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QApplication
 
-from main import MainWindow, inv_Window, run_cc
-from utillis_new_gpu import cut_cal_data
+from dispy.main import MainWindow, inv_Window, run_cc
+from dispy.utillis_new_gpu import cut_cal_data
 
 
 class GuiInputTests(unittest.TestCase):
@@ -73,7 +73,7 @@ class GuiInputTests(unittest.TestCase):
             picchose=Mock(),
             cc_plot=Mock(),
         )
-        with patch("main.QMessageBox.warning") as warning:
+        with patch("dispy.main.QMessageBox.warning") as warning:
             for entry, values in (("", data), ("invalid", data), ("421", data), ("401", data), ("400", [])):
                 window.picchose.text.return_value = entry
                 MainWindow.plot_with_matplotlib(window, values)
@@ -91,7 +91,7 @@ class GuiInputTests(unittest.TestCase):
         progress = []
         worker.finished_signal.connect(messages.append)
         worker.progress_signal.connect(progress.append)
-        with patch("main.cut_cal_data", side_effect=FileNotFoundError("missing HDF5")):
+        with patch("dispy.main.cut_cal_data", side_effect=FileNotFoundError("missing HDF5")):
             worker.run()
         self.assertEqual(messages, ["Cross-correlation failed: missing HDF5"])
         self.assertNotIn(100, progress)
@@ -113,7 +113,7 @@ class GuiInputTests(unittest.TestCase):
                 "meta_flag": False,
                 "files_num": 2,
             }
-            with patch("utillis_new_gpu.get_memory", return_value=512):
+            with patch("dispy.utillis_new_gpu.get_memory", return_value=512):
                 with self.assertRaisesRegex(ValueError, r"02\.h5:.*disagrees"):
                     cut_cal_data(config, Mock(), Mock(), Mock(), Mock(), Mock(), lambda: True)
 

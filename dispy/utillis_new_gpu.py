@@ -57,7 +57,7 @@ except Exception:
     pynvml = None
     HAS_PYNVML = False
 from dataclasses import dataclass
-from h5_auto import (
+from .h5_auto import (
     find_data_struct, read_data_compat, resolve_h5_files, validate_h5_sampling, validate_h5_spacing,
 )
 

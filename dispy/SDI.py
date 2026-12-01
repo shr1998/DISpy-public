@@ -5,13 +5,13 @@ import numpy as np
 import torch
 
 # import utillis_new_test_1
-from _surf96_vector_gpu import dltar4_vector
-from model_init import monte_carlo_sampling
+from ._surf96_vector_gpu import dltar4_vector
+from .model_init import monte_carlo_sampling
 # from utils import *
-from utillis_new_gpu import *
+from .utillis_new_gpu import *
 from scipy.interpolate import interp2d
 from tqdm import tqdm
-from fw_surf import *
+from .fw_surf import *
 
 
 def extract_values_from_nested(data):

@@ -717,7 +717,7 @@ class Ui_MainWindow(object):
         self.menuFILE.setTitle(_translate("MainWindow", "file"))
         self.action.setText(_translate("MainWindow", "save"))
 
-import backgrand_rc
+from . import backgrand_rc
 
 if __name__ == "__main__":
     import sys
