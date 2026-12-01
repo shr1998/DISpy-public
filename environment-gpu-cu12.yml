@@ -3,7 +3,7 @@
 # Usage:
 #   conda env create -f environment-gpu-cu12.yml
 #   conda activate dispy-py310-cu12
-#   python -m unittest discover -s . -p "test_*.py" -v
+#   python -m unittest discover -s tests -v
 name: dispy-py310-cu12
 channels:
   - conda-forge

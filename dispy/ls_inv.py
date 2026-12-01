@@ -7,8 +7,8 @@ import time
 
 import numpy as np
 # from _surf96 import dltar,surf96
-from _surf96_np import dltar4_vector
-from gsurf96 import surf96
+from ._surf96_np import dltar4_vector
+from .gsurf96 import surf96
 from scipy.optimize import least_squares,minimize
 from scipy.interpolate import interp1d
 

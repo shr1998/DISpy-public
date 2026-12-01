@@ -2,7 +2,7 @@ import unittest
 
 import numpy as np
 
-from dispersion_centerline import extract_dispersion_centerlines, order_centerlines_by_min_frequency
+from dispy.dispersion_centerline import extract_dispersion_centerlines, order_centerlines_by_min_frequency
 
 
 class DispersionCenterlineTests(unittest.TestCase):

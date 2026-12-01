@@ -51,7 +51,7 @@ def main():
         import h5py
         import numpy as np
         import yaml
-        from h5_auto import find_data_struct, read_h5_params
+        from dispy.h5_auto import find_data_struct, read_h5_params
 
         require(find_data_struct(args.data_file) == DATASET, "Unexpected waveform dataset.")
         with h5py.File(args.data_file) as handle:
@@ -66,7 +66,7 @@ def main():
 
         stage, started = "cross_correlation", time.perf_counter()
         import cupy as cp
-        import utillis_new_gpu as cc
+        from dispy import utillis_new_gpu as cc
 
         config = yaml.safe_load((ROOT / "configs/manual/hefei_public_15min.yaml").read_text(encoding="utf-8"))
         params = config["cc"]
@@ -91,7 +91,7 @@ def main():
                hdf5="NCF/cc2.h5")
 
         stage, started = "phase_shift", time.perf_counter()
-        import disp_cal
+        from dispy import disp_cal
         from matplotlib.figure import Figure
         from matplotlib.backends.backend_agg import FigureCanvasAgg
 

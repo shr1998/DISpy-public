@@ -5,7 +5,7 @@ from pathlib import Path
 import h5py
 import numpy as np
 
-from h5_auto import (
+from dispy.h5_auto import (
     read_h5_params, resolve_h5_config_paths, resolve_h5_files, validate_h5_sampling, validate_h5_spacing,
 )
 

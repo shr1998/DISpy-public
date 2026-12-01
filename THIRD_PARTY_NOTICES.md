@@ -12,7 +12,7 @@ Herrmann. Computer Programs in Seismology is distributed under the MIT License:
 
 https://www.eas.slu.edu/eqc/ComputerProgramsSeismology/index.html
 
-The Numba/Python Surf96 implementation in `_surf96.py`, `_surf96_np.py`,
+The Numba/Python Surf96 implementation under `dispy/` in `_surf96.py`, `_surf96_np.py`,
 `_surf96_vector_gpu.py`, `_surf96_vectorAll_gpu.py`, and `gsurf96.py` is derived
 from the BSD-licensed `disba` project:
 

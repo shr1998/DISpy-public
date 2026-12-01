@@ -6,7 +6,7 @@
 # from arg_get import gen_init_model as gen1
 import numpy as np
 
-import _surf96_vectorAll_gpu as surf96_vector_all_gpu
+from . import _surf96_vectorAll_gpu as surf96_vector_all_gpu
 import torch
 
 ifunc_list = {
