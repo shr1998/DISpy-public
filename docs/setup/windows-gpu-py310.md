@@ -155,7 +155,47 @@ Do not use the [historical requirements](../../packaging/legacy/requirements.txt
   uses thickness in km, Vs in m/s, and density in g/cm³. The forward
   and Brocher calculations use Vs and Vp in km/s and density in g/cm³.
 
-## Verified field-data check
+## Reproduce with public Hefei data
+
+After installing DISpy, download
+[`DISpy_DAS_20220325_0000_0015.h5`](https://data.mendeley.com/public-files/datasets/6stx9wytt9/files/4a3e1d91-4ffc-4262-bf8e-7273b735eb5a/file_downloaded)
+from [Mendeley Data v1](https://data.mendeley.com/datasets/6stx9wytt9/1)
+and place it in `data/` at the repository root. Only this file (84 MB) is
+needed; do not download the full day for this check.
+
+From the repository root, run:
+
+```powershell
+.\.venv\Scripts\python.exe tools/manual_tests/run_hefei_public_15min.py
+```
+
+Use `--data-file "C:/path/to/DISpy_DAS_20220325_0000_0015.h5"`
+if the file is stored elsewhere. If you installed manually, use the
+Python executable for that environment instead.
+
+The script verifies the published SHA-256, dimensions and acquisition
+metadata. It processes the entire 00:00-00:15 UTC record on 25 March
+2022 at its deposited rate of 100 Hz, without decimating it again.
+The [example configuration](../../configs/manual/hefei_public_15min.yaml)
+uses 30 non-overlapping 30 s windows and one 240 m subarray starting at
+channel 620. The public file contains 401 channels; this check uses just
+the channels needed for that subarray.
+
+The default output directory, `output/hefei-public-15min/`, contains:
+
+| File | Expected result |
+| --- | --- |
+| `report.json` | Input, cross-correlation and phase shift pass; `overall` is `pass`. |
+| `NCF/cc2.h5` | Reopened NCF with shape `(1, 121, 3000)`: source, offset, lag sample. |
+| `phase_shift.npz` | Energy with shape `(1, 130, 571)`, plus velocity and frequency axes. |
+| `phase_shift.png` | A preview of the computed dispersion image. |
+
+No U-Net checkpoint, proprietary source, or original 200 Hz waveform is
+needed. This verifies the public HDF5-to-dispersion chain under the Windows
+GPU installation profile. It does not reproduce the full-day section,
+verify inversion, or benchmark GPU speed.
+
+## Original one-minute field-data check
 
 From the same environment, supply the original one-minute Hefei HDF5
 sample and the matching U-Net weights. The research data are referenced

@@ -1,0 +1,48 @@
+# Mendeley Data v1, first 900 s block. The deposited data are already at 100 Hz.
+# Read columns 220..341 (absolute channels 620..741). The 240 m aperture
+# uses channels 620..740; the last input column satisfies the CCF source bound.
+cc:
+  datatype: H5
+  data_path: ../../data/DISpy_DAS_20220325_0000_0015.h5
+  files_jug: single
+  read_channel_range: [220, 342]
+  channel_origin: 620
+  samplerate: 100
+  samplerate_in_use: 100
+  time_len: 900
+  cc_len: 30
+  time_step: 30
+  time_range: 15
+  dr: 2.0
+  b_ch: 0
+  e_ch: 122
+  c_range: 120
+  step: 10
+  freqmin: 2.0
+  freqmax: 40.0
+  freq_norm: rma
+  smooth_N: 10
+  substack: true
+  whole_array: false
+  files_num: 1
+  meta_flag: false
+  STA: false
+  outputdir: ../../output/hefei-public-15min
+
+disp:
+  range: [0, 10]
+  method: Phaseshift
+  Part: causal
+  fmin: 2.0
+  fmax: 40.0
+  vmin: 150.0
+  vmax: 800.0
+  dv: 5.0
+  dt: 0.01
+  dr: 2.0
+  cc_len: 30
+  time_range: 15
+  c_range: 120
+  step: 10
+
+inv_para: {}

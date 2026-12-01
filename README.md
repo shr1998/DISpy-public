@@ -64,9 +64,10 @@ data. Relative HDF5 input paths are resolved from the YAML file's directory.
    requires a compatible U-Net checkpoint.
 
 See the [parameter-file guide](docs/setup/windows-gpu-py310.md#run-from-a-parameter-file)
-for input details or the
-[Hefei field-data check](docs/setup/windows-gpu-py310.md#verified-field-data-check)
-for an end-to-end example.
+for input details. To try DISpy with public data, follow the
+[15-minute Hefei reproduction](docs/setup/windows-gpu-py310.md#reproduce-with-public-hefei-data).
+You only need one HDF5 file to produce a new NCF and phase-shift image,
+without U-Net weights.
 
 ## Features
 
