@@ -116,7 +116,7 @@ class DispersionMethodTests(unittest.TestCase):
                 arg = (np.pi * 15.0 * tau) ** 2
                 cc[0, trace] += amp * (1.0 - 2.0 * arg) * np.exp(-arg)
 
-        for part in ('causal', 'both'):
+        for part in ('causal', 'noncausal', 'both'):
             params = dict(
                 range=[0, 1], step=1, fmin=5.0, fmax=30.0,
                 vmin=150.0, vmax=600.0, dv=10.0, df=0.2,
@@ -138,6 +138,81 @@ class DispersionMethodTests(unittest.TestCase):
                     fi = int(np.argmin(np.abs(freqs - 15.0)))
                     peak_v = float(vels[np.argmax(image[0, :, fi])])
                     self.assertAlmostEqual(peak_v, 300.0, delta=20.0)
+
+    def test_fk_is_authentic_unwhitened_rfft2_distinct_from_phase_shift(self):
+        dt, dr, ntime, ntraces = 0.01, 2.0, 1000, 61
+        center = ntime // 2
+        t = (np.arange(ntime) - center) * dt
+        cc = np.zeros((1, ntraces, ntime), dtype=np.float64)
+        for trace in range(ntraces):
+            offset = trace * dr
+            # Asymmetric causal (300 m/s) vs noncausal (500 m/s) waves, plus strong spectral tilt
+            tau_c = t - offset / 300.0
+            tau_n = t + offset / 500.0
+            arg_c = (np.pi * 15.0 * tau_c) ** 2
+            arg_n = (np.pi * 15.0 * tau_n) ** 2
+            cc[0, trace] = (1.0 - 2.0 * arg_c) * np.exp(-arg_c) + 0.6 * (1.0 - 2.0 * arg_n) * np.exp(-arg_n)
+
+        base = dict(
+            range=[0, 1], step=1, fmin=6.0, fmax=28.0,
+            vmin=150.0, vmax=650.0, dv=5.0, df=0.2,
+            dt=dt, dr=dr, cc_len=ntime * dt, time_range=5.0,
+        )
+        res_ps, res_fk_c, res_fk_n = [], [], []
+        disp_cal.cal({**base, 'Part': 'causal'}, cc, lambda *_: None, res_ps.append, lambda *_: None, use_gpu=False)
+        disp_cal.cal_fk({**base, 'Part': 'causal'}, cc, lambda *_: None, res_fk_c.append, lambda *_: None)
+        disp_cal.cal_fk({**base, 'Part': 'noncausal'}, cc, lambda *_: None, res_fk_n.append, lambda *_: None)
+
+        ps_img, ps_ext = res_ps[0]
+        fk_c, fk_ext = res_fk_c[0]
+        fk_n, _ = res_fk_n[0]
+        self.assertEqual(fk_c.shape, (1, 101, 111))
+
+        # Interpolate Phase-Shift onto the FK grid to verify authentic energy-map distinction
+        from scipy.interpolate import RegularGridInterpolator
+        ps_freqs = np.linspace(ps_ext[0], ps_ext[1], ps_img.shape[2])
+        ps_vels = np.linspace(ps_ext[2], ps_ext[3], ps_img.shape[1])
+        fk_freqs = np.linspace(fk_ext[0], fk_ext[1], fk_c.shape[2])
+        fk_vels = np.linspace(fk_ext[2], fk_ext[3], fk_c.shape[1])
+        ps_interp = RegularGridInterpolator((ps_vels, ps_freqs), ps_img[0], bounds_error=False, fill_value=0.0)
+        VV_fk, FF_fk = np.meshgrid(fk_vels, fk_freqs, indexing='ij')
+        ps_on_fk = ps_interp(np.stack([VV_fk, FF_fk], axis=-1))
+        corr = float(np.corrcoef(ps_on_fk.ravel(), fk_c[0].ravel())[0, 1])
+        self.assertLess(corr, 0.90)
+
+        fi_c = int(np.argmin(np.abs(fk_freqs - 15.0)))
+        fi_n = int(np.argmin(np.abs(fk_freqs - 20.0)))
+        self.assertAlmostEqual(float(fk_vels[np.argmax(fk_c[0, :, fi_c])]), 300.0, delta=20.0)
+        self.assertAlmostEqual(float(fk_vels[np.argmax(fk_n[0, :, fi_n])]), 500.0, delta=25.0)
+
+    def test_cc_fj_preserves_signed_bessel_spectrum_and_aperture(self):
+        dt, dr, ntime, ntraces = 0.01, 2.0, 1000, 61
+        center = ntime // 2
+        t = (np.arange(ntime) - center) * dt
+        cc = np.zeros((1, ntraces, ntime), dtype=np.float64)
+        for trace in range(ntraces):
+            offset = trace * dr
+            amp = 1.0 / (max(offset, 1.0) ** 2)
+            for sign in (1.0, -1.0):
+                tau = t - sign * offset / 300.0
+                arg = (np.pi * 15.0 * tau) ** 2
+                cc[0, trace] += amp * (1.0 - 2.0 * arg) * np.exp(-arg)
+
+        params = dict(
+            range=[0, 1], step=1, fmin=5.0, fmax=30.0,
+            vmin=150.0, vmax=600.0, dv=10.0,
+            dt=dt, dr=dr, cc_len=ntime * dt, time_range=5.0, Part='both',
+        )
+        received = []
+        disp_cal.cc_fj(params, cc, lambda *_: None, received.append, lambda *_: None)
+        image, extent = received[0]
+        self.assertLess(float(np.min(image)), -0.1)
+        self.assertAlmostEqual(float(np.max(image)), 1.0, places=6)
+        freqs = np.linspace(extent[0], extent[1], image.shape[2])
+        vels = np.linspace(extent[2], extent[3], image.shape[1])
+        fi = int(np.argmin(np.abs(freqs - 15.0)))
+        peak_v = float(vels[np.argmax(image[0, :, fi])])
+        self.assertAlmostEqual(peak_v, 300.0, delta=20.0)
 
 
 if __name__ == '__main__':
