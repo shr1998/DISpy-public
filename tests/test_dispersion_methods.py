@@ -81,6 +81,25 @@ class DispersionMethodTests(unittest.TestCase):
         cube = disp_cal._ensure_cc_cube(self.cc[:1])
         self.assertEqual(cube.shape, (1, 18, 400))
 
+    def test_phase_shift_preserves_near_zero_lag_energy(self):
+        dt, dr, ntime = 0.01, 2.0, 400
+        center = ntime // 2
+        cc = np.zeros((1, 10, ntime), dtype=np.float64)
+        # All arrivals fall within 0..10 samples (< 15) of zero lag.
+        for trace in range(cc.shape[1]):
+            arrival = center + trace
+            cc[0, trace, arrival] = 1.0
+        params = dict(
+            range=[0, 1], step=1, fmin=2.0, fmax=40.0,
+            vmin=150.0, vmax=800.0, dv=50.0,
+            dt=dt, dr=dr, cc_len=ntime * dt, time_range=2.0, Part='causal',
+        )
+        received = []
+        disp_cal.cal(params, cc, lambda *_: None, received.append, lambda *_: None, use_gpu=False)
+        image, _ = received[0]
+        self.assertTrue(np.isfinite(image).all())
+        self.assertGreater(np.max(image), 0.0)
+
 
 if __name__ == '__main__':
     unittest.main()
