@@ -14,6 +14,7 @@ SHA256 = "cc5a82216b0c2f50a538dd333cee0e44e357a4a02e198767ff54313304a82e6d"
 DATASET = "Acquisition/Raw[0]/RawData"
 RECORD = "DISpy_DAS_20220325_0000_0015.h5"
 DOI = "10.17632/6stx9wytt9.1"
+CONFIG = ROOT / "example.yaml"
 
 
 def require(condition, message):
@@ -22,9 +23,15 @@ def require(condition, message):
 
 
 def main():
+    import yaml
+    from dispy.h5_auto import resolve_h5_config_paths
+
+    config = yaml.safe_load(CONFIG.read_text(encoding="utf-8"))
+    params = config["cc"]
+    resolve_h5_config_paths(params, CONFIG)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--data-file", type=Path, default=ROOT / "data" / RECORD)
-    parser.add_argument("--output-dir", type=Path, default=ROOT / "output" / "hefei-public-15min")
+    parser.add_argument("--data-file", type=Path, default=Path(params["data_path"]))
+    parser.add_argument("--output-dir", type=Path, default=ROOT / params["outputdir"])
     args = parser.parse_args()
     report = {"doi": DOI, "record": RECORD, "python_version": sys.version.split()[0],
               "overall": "fail", "stages": {}}
@@ -50,7 +57,6 @@ def main():
 
         import h5py
         import numpy as np
-        import yaml
         from dispy.h5_auto import find_data_struct, read_h5_params
 
         require(find_data_struct(args.data_file) == DATASET, "Unexpected waveform dataset.")
@@ -68,8 +74,6 @@ def main():
         import cupy as cp
         from dispy import utillis_new_gpu as cc
 
-        config = yaml.safe_load((ROOT / "configs/manual/hefei_public_15min.yaml").read_text(encoding="utf-8"))
-        params = config["cc"]
         params.update(data_path=str(args.data_file.resolve()), outputdir=str(output))
         messages, outputs = [], []
         props = cp.cuda.runtime.getDeviceProperties(cp.cuda.Device().id)

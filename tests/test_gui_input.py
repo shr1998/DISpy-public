@@ -14,7 +14,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QApplication
 
-from dispy.main import MainWindow, RawNCFPlotWidget, inv_Window, run_cc, run_disp
+from dispy.main import DEFAULT_CONFIG_PATH, MainWindow, RawNCFPlotWidget, inv_Window, run_cc, run_disp
 from dispy.utillis_new_gpu import cut_cal_data
 
 
@@ -81,6 +81,28 @@ class GuiInputTests(unittest.TestCase):
         with patch('dispy.main.QMessageBox.warning') as warning:
             MainWindow.show_dispersion_error(window, errors[0])
         warning.assert_called_once_with(window, 'Dispersion calculation', errors[0])
+
+    def test_default_example_loads_hefei_processing_parameters(self):
+        with patch("sys.stdout"), patch("sys.stderr"):
+            window = MainWindow()
+        self.addCleanup(window.close)
+        self.assertEqual(window.parampath.text(), DEFAULT_CONFIG_PATH)
+        with patch('dispy.main.QMessageBox.critical') as error:
+            window.load_params()
+            window.load_params_disp()
+        error.assert_not_called()
+
+        cc, disp = window.params, window.params_disp
+        expected_file = Path(DEFAULT_CONFIG_PATH).parent / 'data' / 'DISpy_DAS_20220325_0000_0015.h5'
+        self.assertEqual(Path(cc['data_path']), expected_file)
+        self.assertEqual((cc['samplerate'], cc['samplerate_in_use'], cc['time_len']), (100, 100, 900))
+        self.assertEqual((cc['cc_len'], cc['time_step'], cc['time_range']), (30, 30, 15))
+        self.assertEqual((cc['read_channel_range'], cc['channel_origin']), ([220, 342], 620))
+        self.assertEqual((cc['dr'] * cc['c_range'], cc['dr'] * cc['step']), (240, 20))
+        self.assertEqual((cc['freq_norm'], cc['substack']), ('rma', True))
+        self.assertEqual((disp['method'], disp['Part'], disp['range']), ('Phaseshift', 'causal', [0, 10]))
+        self.assertEqual((disp['fmin'], disp['fmax'], disp['vmin'], disp['vmax'], disp['dv']),
+                         (2.0, 40.0, 150.0, 800.0, 5.0))
 
     def test_parameter_units_do_not_change_saved_yaml(self):
         # MainWindow installs GUI output streams; restore the test runner streams.
