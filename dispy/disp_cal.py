@@ -41,6 +41,64 @@ def _ensure_cc_cube(cc_data):
     return cc
 
 
+def _finite_parameter(params, name, unit):
+    value = params.get(name)
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        number = math.nan
+    if not math.isfinite(number):
+        raise ValueError(f"disp.{name}={value!r}: enter a finite number in {unit}.")
+    return number
+
+
+def _lag_window(params, n_samples, *, use_cc_len=True):
+    dt = _finite_parameter(params, 'dt', 'seconds')
+    if dt <= 0:
+        raise ValueError(f"disp.dt={dt:g} s must be positive. Check the CCF sampling interval.")
+
+    center = n_samples // 2
+    if use_cc_len:
+        cc_len = _finite_parameter(params, 'cc_len', 'seconds')
+        if cc_len <= 0 or abs(cc_len - n_samples * dt) > 1.000001 * dt:
+            raise ValueError(
+                f"disp.cc_len={cc_len:g} s does not match the loaded CCF: "
+                f"{n_samples} lag samples at disp.dt={dt:g} s span {n_samples * dt:g} s. "
+                "Check cc_len and dt in the CCF metadata."
+            )
+        center = math.floor(cc_len / (2 * dt) + 1e-9)
+
+    available = min(center, n_samples - center)
+    limit = available * dt
+    time_range = _finite_parameter(params, 'time_range', 'seconds')
+    if time_range > limit and not math.isclose(time_range, limit, rel_tol=1e-12):
+        raise ValueError(
+            f"disp.time_range={time_range:g} s exceeds the available one-sided lag "
+            f"of {limit:g} s ({n_samples} lag samples, disp.dt={dt:g} s). "
+            f"Set dispersion time_range to {limit:g} s or less."
+        )
+    requested = math.floor(time_range / dt + 1e-9) if use_cc_len else round(time_range / dt)
+    side_samples = min(available, requested)
+    if side_samples < 4:
+        raise ValueError(
+            f"disp.time_range={time_range:g} s is too short at disp.dt={dt:g} s. "
+            f"Use at least 4 lag samples ({4 * dt:g} s per side)."
+        )
+    return dt, center, side_samples
+
+
+def _frequency_bounds(params, dt):
+    fmin = _finite_parameter(params, 'fmin', 'Hz')
+    fmax = _finite_parameter(params, 'fmax', 'Hz')
+    nyquist = 0.5 / dt
+    if not 0 <= fmin < fmax <= nyquist:
+        raise ValueError(
+            f"disp.fmin={fmin:g} Hz and disp.fmax={fmax:g} Hz are invalid at disp.dt={dt:g} s. "
+            f"Use 0 <= fmin < fmax <= {nyquist:g} Hz (Nyquist)."
+        )
+    return fmin, fmax
+
+
 def butter_lowpass(cutoff, fs, order=5):
     """
     参数：
@@ -221,6 +279,8 @@ def _phase_shift_stack(rec_fft_n, f, fmin_ind, fmax_ind, v, dr, use_gpu=None):
 
 def cal(params, cc_t, callback_func, callback_plotdata, callback_str1, use_gpu=None):
     cc_t = _ensure_cc_cube(cc_t)
+    dt, len_t, side_samples = _lag_window(params, cc_t.shape[-1])
+    fmin, fmax = _frequency_bounds(params, dt)
     start_sta = max(0, int(np.ceil(params['range'][0] / params['step'])))
     end_sta = min(int(np.floor(params['range'][1] / params['step'])), cc_t.shape[0])
     if end_sta <= start_sta:
@@ -230,38 +290,23 @@ def cal(params, cc_t, callback_func, callback_plotdata, callback_str1, use_gpu=N
         )
     cc = cc_t[:, 1:, :]
     # files.sort(key=lambda files: files.split('_')[-1])
-    fmin = params['fmin']
-    fmax = params['fmax']
     vmax = params['vmax']
     vmin = params['vmin']
     dv = params['dv']
-    TBP_x = 8
-    TBP_y = 8
     v = np.arange(vmax, vmin, -dv)
-    lv = len(v)
-    dt = params['dt']
     dr = params['dr']
     E_all = []
-    # cc = cc.decimate(factor=10)
-    len_t = int((params['cc_len'] / dt) / 2)
-    # cc = cc[:, :, len_t - int(params['time_range'] / dt):len_t + int(params['time_range'] / dt)]
-
-    [nx, nt1] = cc[0, :, len_t - int(params['time_range'] / dt):len_t + int(params['time_range'] / dt)].shape
-    Fs = 1 / dt
-    r_scale = [tra * params['dr'] for tra in range(cc.shape[-2])]
-    t_scalef = [i * dt for i in list(range(-int(params['time_range'] / dt), int(params['time_range'] / dt)))]
-    f = Fs * np.arange(0, (nt1/ 2)) / nt1
-    ind = [i for i, num in enumerate(f) if num > fmin]
-    fmin_ind = ind[0] - 1
-    ind = [i for i, num in enumerate(f) if num >= fmax]
-    fmax_ind = ind[0]
+    f = (1 / dt) * np.arange((side_samples + 1) // 2) / side_samples
+    fmin_ind = max(1, int(np.searchsorted(f, fmin)) - 1)
+    fmax_ind = int(np.searchsorted(f, fmax))
+    if fmax_ind <= fmin_ind:
+        raise ValueError(
+            f"No usable FFT bins for disp.fmin={fmin:g} Hz and disp.fmax={fmax:g} Hz "
+            f"at disp.time_range={float(params['time_range']):g} s "
+            f"(frequency spacing {1 / (dt * side_samples):g} Hz). "
+            "Widen the frequency band or increase time_range within the available lag."
+        )
     freq = f[fmin_ind:fmax_ind]
-    period = 1 / freq
-    lf = len(freq)
-    threadperblock = (TBP_x, TBP_y)
-    blockspergrid_x = int(np.ceil(lv / threadperblock[0]))
-    blockspergrid_y = int(np.ceil(lf / threadperblock[1]))
-    blockspergrid = (blockspergrid_x, blockspergrid_y)
     for i in range(0, end_sta-start_sta):
         source_index = i + start_sta
         callback_str1('Calculating disp')
@@ -282,14 +327,12 @@ def cal(params, cc_t, callback_func, callback_plotdata, callback_str1, use_gpu=N
         #         min(int((len_t + (params['cutpoint'][1][i_sta]) / dt)), seisdata_full.shape[-1]):] = 0
         #         seisdata_full[i_sta,
         #         :max(int((len_t + (params['cutpoint'][0][i_sta]) / dt)), 0)] = 0
-        seisdata_full_t = seisdata_full[:,
-                        int(len_t) - int(params['time_range'] / params['dt']):int(len_t) + int(
-                            params['time_range'] / params['dt'])]
-        center = int(params['time_range'] / params['dt'])
+        seisdata_full_t = seisdata_full[:, len_t - side_samples:len_t + side_samples]
+        center = side_samples
         seisdata_full_t[:, max(0, center - 15):center + 15] = 0
             # causal
         part = str(params.get('Part', 'causal')).strip().lower()
-        t_split = int(params['time_range'] / params['dt'])
+        t_split = side_samples
         if part == 'causal':
             seisdata = seisdata_full_t[:, t_split:]
         elif part in ('noncausal', 'acausal'):
@@ -309,16 +352,6 @@ def cal(params, cc_t, callback_func, callback_plotdata, callback_str1, use_gpu=N
         # cc = cc.normalize()
         # plt.title('NCF_%s' %files[i].split('/')[-1] )
         [nx, nt] = n_cc.shape
-        f = Fs * np.arange(0, (nt / 2)) / nt
-
-        fmin_ind = max(1, int(np.searchsorted(f, fmin)) - 1)
-        fmax_ind = min(len(f), int(np.searchsorted(f, fmax)))
-        if fmax_ind <= fmin_ind:
-            raise ValueError(
-                f"Invalid frequency window [{fmin}, {fmax}] Hz for frequency axis [{f[0]:.3g}, {f[-1]:.3g}] Hz."
-            )
-
-        freq = f[fmin_ind:fmax_ind]
         rec_fft = np.zeros((nx, nt), dtype=complex)
         for j in range(nx):
             rec_fft[j, :] = fft.fft(n_cc[j, :], nt, 0)
@@ -486,7 +519,8 @@ def _dispersion_input(params, cc_t):
     if cc.shape[1] < 3:
         raise ValueError("CCF data must have shape (source, trace, time)")
 
-    dt = float(params['dt'])
+    dt, center, side_samples = _lag_window(params, cc.shape[-1], use_cc_len=False)
+    fmin, fmax = _frequency_bounds(params, dt)
     dr = float(params['dr'])
     if dt <= 0 or dr <= 0:
         raise ValueError("dt and dr must be positive")
@@ -497,12 +531,6 @@ def _dispersion_input(params, cc_t):
     end = min(int(np.floor(float(range_value[1]) / step)), cc.shape[0])
     if end <= start:
         start, end = 0, cc.shape[0]
-
-    center = cc.shape[-1] // 2
-    requested = max(int(round(float(params['time_range']) / dt)), 2)
-    side_samples = min(requested, center, cc.shape[-1] - center)
-    if side_samples < 4:
-        raise ValueError("The selected CCF time window is too short")
 
     part = str(params.get('Part', 'causal')).lower()
     gathers = []
@@ -517,11 +545,14 @@ def _dispersion_input(params, cc_t):
         gathers.append(np.ascontiguousarray(branch, dtype=np.float64))
 
     frequencies_all = np.fft.rfftfreq(side_samples, dt)
-    use_frequency = ((frequencies_all >= float(params['fmin'])) &
-                     (frequencies_all <= float(params['fmax'])))
+    use_frequency = (frequencies_all >= fmin) & (frequencies_all <= fmax)
     frequencies = frequencies_all[use_frequency]
     if frequencies.size == 0:
-        raise ValueError("No FFT frequencies fall inside fmin/fmax")
+        raise ValueError(
+            f"No FFT bins for disp.fmin={fmin:g} Hz and disp.fmax={fmax:g} Hz "
+            f"(frequency spacing {1 / (dt * side_samples):g} Hz). "
+            "Widen the frequency band or increase disp.time_range within the available lag."
+        )
 
     velocities = np.arange(
         float(params['vmin']),
@@ -646,17 +677,15 @@ def cal_fk(params, ccdata_t, callback_func, callback_plotdata, callback_str1):
     """
     callback_str1("Starting FK->FV calculation...")
     ccdata = _ensure_cc_cube(ccdata_t)[:, 1:, :]
+    dt, len_t, side_samples = _lag_window(params, ccdata.shape[-1])
     start_sta = int(np.ceil(params['range'][0]/params['step']))
     end_sta = int(np.floor(params['range'][1]/params['step']))
-    fmin = params['fmin']
-    fmax = params['fmax']
+    fmin, fmax = _frequency_bounds(params, dt)
     vmin = params['vmin']
     vmax = params['vmax']
     dv = params['dv']
     df = params['df']
-    dt = params['dt']
     dr = params.get('dr', 1.0)  # 站间距(m),你可以在params里给定
-    len_t = int((params['cc_len'] / dt) / 2)
     Nshots, Nstations, Nt = ccdata.shape
     Fs = 1 / params['dt']
 
@@ -699,9 +728,7 @@ def cal_fk(params, ccdata_t, callback_func, callback_plotdata, callback_str1):
         for i_sta in range(ccdata.shape[1]):
             seisdata_full[i_sta, :] = ccdata_t[i, i_sta, :]
             seisdata_full[i_sta] /= seisdata_full[i_sta].max()
-        seisdata_full_t = seisdata_full[:,
-                        int(len_t) - int(params['time_range'] / params['dt']):int(len_t) + int(
-                            params['time_range'] / params['dt'])]
+        seisdata_full_t = seisdata_full[:, len_t - side_samples:len_t + side_samples]
         # if params['Part'] == 'causal':
         #     seisdata = seisdata_full_t[:, int(params['time_range'] / params['dt']):]
         # if params['Part'] == 'noncausal':

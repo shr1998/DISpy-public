@@ -38,7 +38,7 @@ disp:
   df: 0.1         # Hz, frequency increment
   dt: 0.01        # s, sample interval
   cc_len: 10      # s, correlation window length
-  time_range: 10  # s, lag range
+  time_range: 5   # s, one-sided lag; cannot exceed the loaded CCF lag on either side
   save_path: false
   dr: 10.0        # m between channels
   Part: causal
