@@ -1,0 +1,6 @@
+.git
+.github
+.venv
+.tmp
+__pycache__
+*.py[cod]

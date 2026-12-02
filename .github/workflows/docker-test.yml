@@ -1,0 +1,28 @@
+name: Docker clean build & test
+
+on:
+  pull_request:
+  push:
+    branches: [main, srl-reproducibility]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  docker-build-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Build CPU/headless Docker image (includes build-time unit tests)
+        run: docker build --progress=plain -t dispy:cpu .
+
+      - name: Verify dependency consistency inside container
+        run: docker run --rm dispy:cpu python -m pip check
+
+      - name: Run headless unit test suite inside container
+        run: docker run --rm -e QT_QPA_PLATFORM=offscreen dispy:cpu python -m unittest discover -s /app/tests -v
