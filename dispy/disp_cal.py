@@ -24,6 +24,7 @@ except Exception:
 from scipy import fft
 import matplotlib.pyplot as plt
 from scipy.fft import fftfreq, rfftfreq
+from scipy.interpolate import RegularGridInterpolator
 from scipy.signal import butter, filtfilt
 from scipy.special import hankel1, j0
 # import ccfj
@@ -380,135 +381,23 @@ def cal(params, cc_t, callback_func, callback_plotdata, callback_str1, use_gpu=N
     callback_plotdata([np.array(E_all), extent])
 
 
-def MFJ_cal(params, cc_t, callback_func, callback_plotdata, callback_str1):
-    # cc = cc.get()
-    cc_t = _ensure_cc_cube(cc_t)
-    cc = cc_t[:, 1:, :]
-    start_sta = int(np.ceil(params['range'][0]/params['step']))
-    end_sta = int(np.floor(params['range'][1]/params['step']))
-    fmax = int(params['fmax'])
-    vmax = params['vmax']
-    vmin = params['vmin']
-    dv = params['dv']
-    dt = params['dt']
-    len_t = int((params['cc_len'] / dt) / 2)
-    r_scale = [tra * params['dr'] for tra in range(1, cc_t.shape[-2])]
-    c_scale = np.linspace(vmin, vmax, int((vmax - vmin) / dv) + 1)
-    t_scalef = [i * dt for i in list(range(-int(params['time_range'] / dt), int(params['time_range'] / dt)))]
-    nc = len(c_scale)
-    f_min, df = 1 / (cc.shape[-1] * dt), 1 / (params['time_range'])
-    f = np.fft.rfftfreq(int(1 / dt * params['time_range']), dt)
-    nf = int(fmax / df)
-    f_scale = f[1:nf + 1]
-    extent = [f_scale[0], f_scale[-1], vmin, vmax]
-    H_0 = np.zeros((nf, nc, cc.shape[1] - 1), dtype=complex)
-    H_2 = np.zeros((nf, nc, cc.shape[1] - 1), dtype=complex)
-    H_0, H_2 = hankel1_cal(f_scale, r_scale, c_scale)
-    I_wc_all = []
-    for i in range(0, end_sta-start_sta):
-        callback_str1('Calculating disp')
-        callback_func(i+start_sta)
-        seisdata_full = np.zeros((cc.shape[1], cc.shape[-1]))
-        for i_sta in range(cc.shape[1]):
-            seisdata_full[i_sta, :] = cc_t[i, i_sta, :]
-            # seisdata_full[i_sta] /= seisdata_full[i_sta].max()
-        # # seisdata_full[i_sta, int(time_len * sampling) - 4:int(time_len * sampling) + 4] = 0
-        #     if len(params['cutpoint']) > 1:
-        #         seisdata_full[i_sta,
-        #         min(int((len_t + (params['cutpoint'][1][i_sta]) / dt)), seisdata_full.shape[-1]):] = 0
-        #         seisdata_full[i_sta,
-        #         :max(int((len_t + (params['cutpoint'][0][i_sta]) / dt)), 0)] = 0
-        seisdata_full_t = seisdata_full[:,
-                        int(len_t) - int(params['time_range'] / params['dt']):int(len_t) + int(
-                            params['time_range'] / params['dt'])]
-        # seisdata_full_t[:,
-        # int(params['time_range'] / params['dt']) - 10:int(params['time_range'] / params['dt']) + 10] = 0
-        # # ########################################################################################
-        # # average
-        # p = st[0].data[int(npts / 2):int(npts / 2 + time_len * sampling)]
-        # n = st[0].data[int(npts / 2 - time_len * sampling):int(npts / 2)]
-        # n = n[::-1]
-        # seisdata[i_sta, :] = (p + n) / 2
-        # high_pass_filter = np.array([-1, 1])
-        # seisdata_full_t = seisdata_full.copy()
-        # for i in range(int(time_len * sampling)-smooth_n+1, int(time_len * sampling)+smooth_n+1):
-        #     # seisdata_full[:,i] = np.convolve(seisdata_full[:,i], high_pass_filter, mode='same')
-        #     for j in range(int(ntrace/2)):
-        #         temp = seisdata_full_t[int(-ntrace/2):, i]
-        #         temp[int(ntrace/4)] = seisdata_full_t[j, i]
-        #         temp = np.convolve(temp, high_pass_filter, mode='same')
-        #         seisdata_full[j, i] = temp[int(ntrace/4)]
-        #     for j in range(int(ntrace/2), ntrace):
-        #         temp = seisdata_full_t[:int(ntrace/2), i]
-        #         temp[int(ntrace/4)] = seisdata_full_t[j, i]
-        #         temp = np.convolve(temp, high_pass_filter, mode='same')
-        #         seisdata_full[j, i] = temp[int(ntrace/4)]
-        # seisdata_full[i_sta] = lowpass_filter(seisdata_full[i_sta], 1, 50, order=2)
-        # seisdata_full = fk_filter(seisdata_full, params['dt'], 2 * np.mean(r_scale) / len(r_scale), w=5, show=False, freq_window=1)
-            # causal
-        if params['Part'] == 'causal':
-            seisdata = seisdata_full_t[:, int(params['time_range'] / params['dt']):]
-        # print(i_sta)
-        # seisdata[i_sta, :8] = 0
-        # seisdata[i_sta, i_sta*4:] = 0
-        if params['Part'] == 'noncausal':
-            seisdata = seisdata_full_t[:, :int(params['time_range'] / params['dt'])]
-            seisdata = seisdata[:, ::-1]
-        # seisdata[i_sta, :32] = 0
-        seisdata = np.ascontiguousarray(seisdata)
-        seisdata_fj = seisdata
-        I_wc = MFJ_cuda.MFJ(seisdata_fj, f_scale, c_scale, r_scale, dt, H_0, H_2)
-        I_wc_all.append(I_wc.T)
-
-    callback_plotdata([np.array(I_wc_all), extent])
-        # return img_sum, extent, I_wc_all
-
-
-# def cc_fj(params,cc_t, callback_func, callback_plotdata, callback_str1):
-#     cc_t = cc_t.squeeze()
-#     ch1 = 1
-#     ch2 = cc_t.shape[1]
-#     cc = cc_t[:, :, :]
-#     start_sta = int(np.ceil(params['range'][0]/params['step']))
-#     end_sta = int(np.floor(params['range'][1]/params['step']))
-#     fmax = int(params['fmax'])
-#     fmin = params['fmin']
-#     vmax = params['vmax']
-#     vmin = params['vmin']
-#     dv = params['dv']
-#     dt = params['dt']
-#     len_t = int((params['cc_len'] / dt) / 2)
-#     # r_scale = [tra * params['dr'] for tra in range(1, cc_t.shape[-2])]
-#     r_scale = (np.arange(cc_t.shape[-2])) * params['dr']
-#     r_scale = r_scale[ch1:ch2]
-#     c_scale = np.round(np.linspace(vmin, vmax, int((vmax - vmin) / dv) + 1))
-#     f_scale  = np.fft.rfftfreq(cc_t.shape[-1], dt)
-#     ind = [i for i, num in enumerate(f_scale) if num > fmin]
-#     fmin_ind = ind[0] - 1
-#     ind = [i for i, num in enumerate(f_scale) if num >= fmax]
-#     fmax_ind = ind[0]
-#     freq = f_scale[fmin_ind:fmax_ind]
-#     ds_all=[]
-#     for i in range(0, end_sta - start_sta):
-#         callback_str1('Calculating disp')
-#         callback_func(i+start_sta)
-#         seisdata_full = np.zeros((cc.shape[1], cc.shape[-1]))
-#         for i_sta in range(cc.shape[1]):
-#             seisdata_full[i_sta, :] = cc_t[i, i_sta, :]
-#             # seisdata_full[i_sta] /= seisdata_full[i_sta].max()
-#         seisdata_full_t = seisdata_full[:,
-#                         int(len_t) - int(params['time_range'] / params['dt']):int(len_t) + int(
-#                             params['time_range'] / params['dt'])]
-#         step = 1
-#         seisdata_fj = time_to_freq(seisdata_full,  channels=[ch1, ch2], step=step, do_ifftshift=True)
-#
-#         ds00 = ccfj.fj_noise(np.real(seisdata_fj), r_scale, c_scale, f_scale, fstride=1, itype=0, func=0)
-#         # ds01 = ccfj.fj_noise(np.real(seisdata_fj), r_scale, c_scale, f_scale, fstride=1, itype=1, func=0)
-#         # ds10 = ccfj.fj_noise(np.real(seisdata_fj), r_scale, c_scale, f_scale, fstride=1, itype=0, func=1)
-#         # ds11 = ccfj.fj_noise(np.real(seisdata_fj), r_scale, c_scale, f_scale, fstride=1, itype=1, func=1)
-#         ds_all.append(ds00)
-#     extent = [freq[0], freq[-1], vmin, vmax]
-#     callback_plotdata([np.array(ds_all), extent])
+def _select_dispersion_branch(source, center, side_samples, part):
+    """Extract causal, noncausal, or symmetric NCF lag gather."""
+    normalized = str(part or 'causal').strip().lower()
+    if normalized == 'causal':
+        branch = source[:, center:center + side_samples]
+    elif normalized in ('noncausal', 'acausal'):
+        branch = source[:, center - side_samples:center][:, ::-1]
+    elif normalized in ('both', 'symmetric'):
+        pos = source[:, center:center + side_samples]
+        neg = source[:, center - side_samples:center][:, ::-1]
+        n_min = min(pos.shape[1], neg.shape[1])
+        branch = 0.5 * (pos[:, :n_min] + neg[:, :n_min])
+    else:
+        raise ValueError(
+            f"Unsupported dispersion 'Part'={part!r}; expected 'causal', 'noncausal', or 'both'."
+        )
+    return np.ascontiguousarray(branch, dtype=np.float64)
 
 
 def _dispersion_input(params, cc_t):
@@ -530,17 +419,11 @@ def _dispersion_input(params, cc_t):
     if end <= start:
         start, end = 0, cc.shape[0]
 
-    part = str(params.get('Part', 'causal')).lower()
-    gathers = []
-    for source_index in range(start, end):
-        source = cc[source_index, 1:, :]
-        if part == 'causal':
-            branch = source[:, center:center + side_samples]
-        elif part == 'noncausal':
-            branch = source[:, center - side_samples:center][:, ::-1]
-        else:
-            raise ValueError("Part must be 'causal' or 'noncausal'")
-        gathers.append(np.ascontiguousarray(branch, dtype=np.float64))
+    part = params.get('Part', 'causal')
+    gathers = [
+        _select_dispersion_branch(cc[source_index, 1:, :], center, side_samples, part)
+        for source_index in range(start, end)
+    ]
 
     frequencies_all = np.fft.rfftfreq(side_samples, dt)
     use_frequency = (frequencies_all >= fmin) & (frequencies_all <= fmax)
@@ -564,12 +447,10 @@ def _dispersion_input(params, cc_t):
 
 
 def _frequency_spectra(gathers, use_frequency):
-    spectra = []
-    for gather in gathers:
-        taper = np.hanning(gather.shape[-1])
-        transformed = np.fft.rfft(gather * taper, axis=-1)[:, use_frequency]
-        spectra.append(transformed)
-    return np.asarray(spectra)
+    return np.asarray([
+        np.fft.rfft(gather, axis=-1)[:, use_frequency]
+        for gather in gathers
+    ])
 
 
 def _normalize_frequency_columns(image):
@@ -619,9 +500,11 @@ def cc_fj(params, cc_t, callback_func, callback_plotdata, callback_str1):
         argument = (2.0 * np.pi * frequency * offsets[None, :] /
                     velocities[:, None])
         kernel = j0(argument) * radial_weights
-        result[:, :, frequency_index] = np.abs(np.einsum(
-            'vr,sr->sv', kernel, spectra[:, :, frequency_index], optimize=True
-        ))
+        values = np.einsum(
+            'vr,sr->sv', kernel, np.real(spectra[:, :, frequency_index]), optimize=True
+        )
+        values[values < 0] = 0
+        result[:, :, frequency_index] = values
         callback_func(progress_start + int(
             (frequency_index + 1) * len(gathers) / frequencies.size
         ))
@@ -633,154 +516,73 @@ def cc_fj(params, cc_t, callback_func, callback_plotdata, callback_str1):
     callback_plotdata([result, extent])
 
 
-@cuda.jit(device=True)
-def bilinear_interp(x, y, x_grid, y_grid, data):
-    nx = x_grid.shape[0]
-    ny = y_grid.shape[0]
-    i = 0
-    while i < nx - 2 and x > x_grid[i + 1]:
-        i += 1
-    j = 0
-    while j < ny - 2 and y > y_grid[j + 1]:
-        j += 1
-    x1, x2 = x_grid[i], x_grid[i + 1]
-    y1, y2 = y_grid[j], y_grid[j + 1]
-    Q11 = data[i, j]
-    Q21 = data[i + 1, j]
-    Q12 = data[i, j + 1]
-    Q22 = data[i + 1, j + 1]
-    if x2 == x1 or y2 == y1:
-        return 0.0
-    fxy1 = ((x2 - x) / (x2 - x1)) * Q11 + ((x - x1) / (x2 - x1)) * Q21
-    fxy2 = ((x2 - x) / (x2 - x1)) * Q12 + ((x - x1) / (x2 - x1)) * Q22
-    fxy = ((y2 - y) / (y2 - y1)) * fxy1 + ((y - y1) / (y2 - y1)) * fxy2
-    return fxy
-
-@cuda.jit
-def fk_to_fv_kernel(freqs, wavenums, fk_spectrum, freqs_target, vels_target, fv_spectrum):
-    j, i = cuda.grid(2)
-    nv = vels_target.shape[0]
-    nf = freqs_target.shape[0]
-    if i < nf and j < nv:
-        f = freqs_target[i]
-        v = vels_target[j]
-        k = f / v if v != 0 else 0.0
-        val = bilinear_interp(f, k, freqs, wavenums, fk_spectrum)
-        fv_spectrum[j, i] = val
-
-
 def cal_fk(params, ccdata_t, callback_func, callback_plotdata, callback_str1):
-    """
-    ccdata: np.ndarray, shape = (Nshots, Nstations, Nt)
-    """
+    """Frequency-wavenumber (f-k) to frequency-velocity dispersion transform."""
     callback_str1("Starting FK->FV calculation...")
-    ccdata = _ensure_cc_cube(ccdata_t)[:, 1:, :]
-    dt, len_t, side_samples = _lag_window(params, ccdata.shape[-1])
-    start_sta = int(np.ceil(params['range'][0]/params['step']))
-    end_sta = int(np.floor(params['range'][1]/params['step']))
+    cc_cube = _ensure_cc_cube(ccdata_t)
+    dt, len_t, side_samples = _lag_window(params, cc_cube.shape[-1])
     fmin, fmax = _frequency_bounds(params, dt)
-    vmin = params['vmin']
-    vmax = params['vmax']
-    dv = params['dv']
-    df = params['df']
-    dr = params.get('dr', 1.0)  # 站间距(m),你可以在params里给定
-    Nshots, Nstations, Nt = ccdata.shape
-    Fs = 1 / params['dt']
 
-    freqs_full = rfftfreq(Nt, d=1/Fs)   # 时间轴频率（正频）
-    wavenums_full = fftfreq(Nstations, d=dr)  # 波数，双边
+    step = float(params['step'])
+    start_sta = max(0, int(np.ceil(float(params['range'][0]) / step)))
+    end_sta = min(int(np.floor(float(params['range'][1]) / step)), cc_cube.shape[0])
+    if end_sta <= start_sta:
+        raise ValueError(
+            f"Station range {params['range']} with step={params['step']} yields no valid stations "
+            f"for cc_data with {cc_cube.shape[0]} source gather(s)."
+        )
 
-    # 只取正波数部分（因为面波正向）
-    pos_wavenum = wavenums_full >= 0
-    wavenums = wavenums_full[pos_wavenum].astype(np.float32)
+    vmin = float(params['vmin'])
+    vmax = float(params['vmax'])
+    dv = float(params['dv'])
+    dr = float(params.get('dr', 1.0))
+    if dr <= 0:
+        raise ValueError(f"disp.dr={dr:g} m must be positive.")
 
-    # 目标频率和速度轴
-    freqs_target = np.arange(fmin, fmax + df/2, df).astype(np.float32)
-    vels_target = np.arange(vmin, vmax + dv/2, dv).astype(np.float32)
-    lv = len(vels_target)
-    lf = len(freqs_target)
+    df_raw = params.get('df')
+    df = float(df_raw) if df_raw not in (None, '') and float(df_raw) > 0 else 1.0 / (side_samples * dt)
+    freqs_target = np.arange(fmin, fmax + 0.5 * df, df, dtype=np.float64)
+    vels_target = np.arange(vmin, vmax + 0.5 * dv, dv, dtype=np.float64)
+    if freqs_target.size == 0 or vels_target.size == 0 or np.any(vels_target <= 0):
+        raise ValueError("Target frequency and velocity ranges must be non-empty and positive.")
+
+    part = params.get('Part', 'causal')
+    trace_start = 1 if cc_cube.shape[1] > 1 else 0
+    n_traces = cc_cube.shape[1] - trace_start
+    nfft_x = max(512, 1 << (4 * n_traces - 1).bit_length())
+    k_full = fftfreq(nfft_x, d=dr)
+    # Outgoing causal waves u(x, t) = f(t - x/c) map to negative k_x = -f/c under fft(rfft(u)).
+    neg_idx = np.where(k_full <= 0)[0]
+    order = np.argsort(-k_full[neg_idx])
+    k_pos = -k_full[neg_idx[order]]
+
+    FF, VV = np.meshgrid(freqs_target, vels_target)
+    query_points = np.stack([FF / VV, FF], axis=-1)
 
     fv_all = []
-
-    threadperblock = (16, 16)
-    blockspergrid_x = int(np.ceil(lf / threadperblock[0]))
-    blockspergrid_y = int(np.ceil(lv / threadperblock[1]))
-    blockspergrid = (blockspergrid_y, blockspergrid_x)
-
-    for i in range(0, end_sta - start_sta):
+    for i in range(end_sta - start_sta):
+        source_index = i + start_sta
         callback_str1('Calculating disp')
-        callback_func(i+start_sta)
-        # seisdata_full = np.zeros((ccdata.shape[1], ccdata.shape[-1]))
-        # for i_sta in range(ccdata.shape[1]):
-        #     seisdata_full[i_sta, :] = ccdata_t[shot_idx, i_sta, :]
-        #     seisdata_full[i_sta] /= seisdata_full[i_sta].max()
-        # # # seisdata_full[i_sta, int(time_len * sampling) - 4:int(time_len * sampling) + 4] = 0
-        #     if len(params['cutpoint']) > 1:
-        #         seisdata_full[i_sta,
-        #         min(int((len_t + (params['cutpoint'][1][i_sta]) / dt)), seisdata_full.shape[-1]):] = 0
-        #         seisdata_full[i_sta,
-        #         :max(int((len_t + (params['cutpoint'][0][i_sta]) / dt)), 0)] = 0
-        # seisdata_full[:,
-        # int(len_t) - 10:int(len_t) + 10] = 0
-        seisdata_full = np.zeros((ccdata.shape[1], ccdata.shape[-1]))
-        for i_sta in range(ccdata.shape[1]):
-            seisdata_full[i_sta, :] = ccdata_t[i, i_sta, :]
-            seisdata_full[i_sta] /= seisdata_full[i_sta].max()
-        seisdata_full_t = seisdata_full[:, len_t - side_samples:len_t + side_samples]
-        # if params['Part'] == 'causal':
-        #     seisdata = seisdata_full_t[:, int(params['time_range'] / params['dt']):]
-        # if params['Part'] == 'noncausal':
-        #     seisdata = seisdata_full_t[:, :int(params['time_range'] / params['dt'])]
-        #     seisdata = seisdata[:, ::-1]
-        # seisdata = np.ascontiguousarray(seisdata)
-        # seisdata_fj = np.zeros_like(seisdata)
+        callback_func(source_index)
 
-        # 对空间（Nstations）和时间 (Nt) 做2D FFT（时间用rfft）
-        fk_full = np.abs(np.fft.rfft2(seisdata_full_t))
+        branch = _select_dispersion_branch(
+            cc_cube[source_index, trace_start:, :], len_t, side_samples, part
+        )
+        freqs_rfft = rfftfreq(branch.shape[-1], d=dt)
+        ft = np.fft.rfft(branch, axis=-1)
+        amp = np.abs(ft)
+        ft_norm = np.divide(ft, amp, out=np.zeros_like(ft), where=amp > np.finfo(float).eps)
+        fk_2d = np.abs(np.fft.fft(ft_norm, n=nfft_x, axis=0))
+        fk_half = fk_2d[neg_idx[order], :]
 
-        # 取对应正波数部分
-        fk = fk_full[pos_wavenum, :].astype(np.float32)  # shape (wavenums, freqs)
-
-        # 频率轴对应 rfft 频率
-        freqs = freqs_full[:fk.shape[1]].astype(np.float32)
-
-        # 转置为 (freqs, wavenums)
-        fk_T = fk.T
-
-        # 设备内存
-        d_freqs = cuda.to_device(freqs)
-        d_wavenums = cuda.to_device(wavenums)
-        d_fk_spectrum = cuda.to_device(fk_T)
-        d_freqs_target = cuda.to_device(freqs_target)
-        d_vels_target = cuda.to_device(vels_target)
-        d_fv_spectrum = cuda.to_device(np.zeros((lv, lf), dtype=np.float32))
-
-        # 调用核函数
-        fk_to_fv_kernel[blockspergrid, threadperblock](
-            d_freqs, d_wavenums, d_fk_spectrum,
-            d_freqs_target, d_vels_target, d_fv_spectrum)
-
-        fv_spectrum = d_fv_spectrum.copy_to_host()
-
-        # 归一化每列
-        for i in range(fv_spectrum.shape[1]):
-            col = fv_spectrum[:, i]
-            rng = col.max() - col.min()
-            if rng > 0:
-                fv_spectrum[:, i] = (col - col.min()) / rng
-
-        # 反转速度轴方便显示
+        interp = RegularGridInterpolator(
+            (k_pos, freqs_rfft), fk_half, bounds_error=False, fill_value=0.0
+        )
+        fv_spectrum = _normalize_frequency_columns(interp(query_points))
         fv_all.append(fv_spectrum)
 
-    extent = [freqs_target[0], freqs_target[-1], vmin, vmax]
-    # plt.figure(figsize=(10, 5))
-    # plt.imshow(fv_all[0], extent=extent, aspect='auto', origin='lower', cmap='jet')
-    # plt.colorbar(label='Normalized Energy')
-    # plt.xlabel('Frequency (Hz)')
-    # plt.ylabel('Phase Velocity (m/s)')
-    # plt.title(f'Shot {i} Frequency-Velocity Dispersion')
-    # plt.tight_layout()
-    # plt.show()
-    callback_plotdata([np.array(fv_all), extent])
+    extent = [float(freqs_target[0]), float(freqs_target[-1]), vmin, vmax]
+    result = np.array(fv_all)
+    callback_plotdata([result, extent])
     callback_str1("FK->FV calculation finished.")
-    return np.array(fv_all), extent
+    return result, extent

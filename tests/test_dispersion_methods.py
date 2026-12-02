@@ -51,6 +51,9 @@ class DispersionMethodTests(unittest.TestCase):
     def test_cc_fj(self):
         self._run(disp_cal.cc_fj)
 
+    def test_fk(self):
+        self._run(disp_cal.cal_fk)
+
     def test_phase_shift_accepts_matching_half_window(self):
         self._run(lambda *args: disp_cal.cal(*args, use_gpu=False), velocity_bins=14)
 
@@ -99,6 +102,42 @@ class DispersionMethodTests(unittest.TestCase):
         image, _ = received[0]
         self.assertTrue(np.isfinite(image).all())
         self.assertGreater(np.max(image), 0.0)
+
+    def test_all_methods_recover_synthetic_phase_velocity(self):
+        dt, dr, ntime, ntraces = 0.01, 2.0, 1000, 61
+        center = ntime // 2
+        t = (np.arange(ntime) - center) * dt
+        cc = np.zeros((1, ntraces, ntime), dtype=np.float64)
+        for trace in range(ntraces):
+            offset = trace * dr
+            amp = 1.0 / np.sqrt(max(offset, 1.0))
+            for sign in (1.0, -1.0):
+                tau = t - sign * offset / 300.0
+                arg = (np.pi * 15.0 * tau) ** 2
+                cc[0, trace] += amp * (1.0 - 2.0 * arg) * np.exp(-arg)
+
+        for part in ('causal', 'both'):
+            params = dict(
+                range=[0, 1], step=1, fmin=5.0, fmax=30.0,
+                vmin=150.0, vmax=600.0, dv=10.0, df=0.2,
+                dt=dt, dr=dr, cc_len=ntime * dt, time_range=5.0, Part=part,
+            )
+            methods = (
+                ('Phaseshift', lambda *args: disp_cal.cal(*args, use_gpu=False)),
+                ('FK', disp_cal.cal_fk),
+                ('cc_fj', disp_cal.cc_fj),
+                ('MFJ', disp_cal.MFJ_cal),
+            )
+            for name, method in methods:
+                with self.subTest(part=part, method=name):
+                    received = []
+                    method(params, cc, lambda *_: None, received.append, lambda *_: None)
+                    image, extent = received[0]
+                    freqs = np.linspace(extent[0], extent[1], image.shape[2])
+                    vels = np.linspace(extent[2], extent[3], image.shape[1])
+                    fi = int(np.argmin(np.abs(freqs - 15.0)))
+                    peak_v = float(vels[np.argmax(image[0, :, fi])])
+                    self.assertAlmostEqual(peak_v, 300.0, delta=20.0)
 
 
 if __name__ == '__main__':
