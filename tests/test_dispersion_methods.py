@@ -29,17 +29,18 @@ class DispersionMethodTests(unittest.TestCase):
             'dv': 25.0,
             'dt': dt,
             'dr': dr,
+            'cc_len': ntime * dt,
             'time_range': 4.0,
             'Part': 'causal',
         }
 
-    def _run(self, method):
+    def _run(self, method, velocity_bins=15):
         received = []
         method(self.params, self.cc, lambda value: None, received.append, lambda value: None)
         self.assertEqual(len(received), 1)
         image, extent = received[0]
         self.assertEqual(image.shape[0], 2)
-        self.assertEqual(image.shape[1], 15)
+        self.assertEqual(image.shape[1], velocity_bins)
         self.assertTrue(np.isfinite(image).all())
         self.assertGreater(image.shape[2], 1)
         self.assertEqual(extent[2:], [150.0, 500.0])
@@ -49,6 +50,32 @@ class DispersionMethodTests(unittest.TestCase):
 
     def test_cc_fj(self):
         self._run(disp_cal.cc_fj)
+
+    def test_phase_shift_accepts_matching_half_window(self):
+        self._run(lambda *args: disp_cal.cal(*args, use_gpu=False), velocity_bins=14)
+
+    def test_oversized_lag_window_names_parameter_and_limit(self):
+        cc = np.zeros((1, 3, 1000))
+        params = dict(self.params, dt=0.01, cc_len=10, time_range=10)
+        for method in (disp_cal.cal, disp_cal.cal_fk, disp_cal.cc_fj, disp_cal.MFJ_cal):
+            with self.subTest(method=method.__name__):
+                with self.assertRaisesRegex(ValueError, r"disp\.time_range=10 s.*5 s.*1000 lag samples"):
+                    method(params, cc, lambda *_: None, lambda *_: None, lambda *_: None)
+
+    def test_mismatched_cc_len_names_cc_len_and_dt(self):
+        self.params['cc_len'] = 10
+        with self.assertRaisesRegex(ValueError, r"disp\.cc_len=10 s.*disp\.dt=0\.02 s span 8 s"):
+            self._run(disp_cal.cal)
+
+    def test_frequency_above_nyquist_names_frequency_parameters(self):
+        self.params['fmax'] = 40
+        with self.assertRaisesRegex(ValueError, r"disp\.fmax=40 Hz.*25 Hz \(Nyquist\)"):
+            self._run(disp_cal.cal)
+
+    def test_empty_frequency_band_explains_bin_spacing(self):
+        self.params.update(fmin=0.01, fmax=0.1)
+        with self.assertRaisesRegex(ValueError, r"No usable FFT bins.*frequency spacing 0\.25 Hz"):
+            self._run(disp_cal.cal)
 
     def test_single_source_dimension_is_preserved(self):
         cube = disp_cal._ensure_cc_cube(self.cc[:1])

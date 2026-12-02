@@ -14,7 +14,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QApplication
 
-from dispy.main import MainWindow, inv_Window, run_cc
+from dispy.main import MainWindow, RawNCFPlotWidget, inv_Window, run_cc, run_disp
 from dispy.utillis_new_gpu import cut_cal_data
 
 
@@ -23,11 +23,64 @@ class GuiInputTests(unittest.TestCase):
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
+    def test_correlation_gain_enhances_weak_traces_without_changing_data(self):
+        widget = RawNCFPlotWidget()
+        self.addCleanup(widget.close)
+        data = np.array([[[0, 0, 0, 0], [0, 1e-6, 0, -1e-6]]])
+        original = data.copy()
+        processed = Mock()
+        widget.callback1.connect(processed)
+        params = dict(samplerate_in_use=2, cc_len=2, time_range=10, dr=2, step=5, b_ch=620)
+        widget.plot(data, 0, params)
+        self.assertEqual(widget.ax.get_title(), "Channel 620 | Cross-correlation")
+        np.testing.assert_allclose(widget.ax.lines[1].get_ydata(), 0)
+        self.assertGreater(np.ptp(widget.ax.lines[2].get_ydata()), 1)
+        widget.ax.set_xlim(-0.5, 0.5)
+        widget.waveform_gain.setValue(1.3)
+        self.assertGreater(np.ptp(widget.ax.lines[2].get_ydata()), 4)
+        self.assertEqual(widget.ax.get_xlim(), (-0.5, 0.5))
+        np.testing.assert_array_equal(data, original)
+        np.testing.assert_array_equal(widget.current_data, original[0])
+        processed.assert_called_once()
+        np.testing.assert_array_equal(processed.call_args.args[0], original[0])
+
+    def test_correlation_image_switch_preserves_cut_points(self):
+        widget = RawNCFPlotWidget()
+        self.addCleanup(widget.close)
+        data = np.zeros((1, 1, 4))
+        params = dict(samplerate_in_use=2, cc_len=2, time_range=1, dr=2, step=5)
+        widget.plot(data, 0, params)
+        widget.current_scatter_data = np.array([[0.25, 0]])
+        changed = Mock()
+        widget.callback.connect(changed)
+        widget.reset_btn.click()
+        self.assertFalse(widget.waveform_gain.isEnabled())
+        self.assertEqual(widget.ax.collections[0].get_clim(), (-1, 1))
+        np.testing.assert_allclose(widget.scatter.get_offsets(), [[0.25, 0]])
+        widget.reset_btn.click()
+        self.assertTrue(widget.waveform_gain.isEnabled())
+        changed.assert_not_called()
+
     def assert_unit(self, table, row, unit):
         self.assertEqual(table.horizontalHeaderItem(2).text(), "Unit")
         self.assertEqual(table.item(row, 2).text(), unit)
         self.assertFalse(table.item(row, 2).flags() & Qt.ItemIsEditable)
         self.assertTrue(table.item(row, 1).flags() & Qt.ItemIsEditable)
+
+    def test_dispersion_worker_reports_invalid_lag_as_user_error(self):
+        worker = run_disp(dict(method='Phaseshift', dt=0.01, cc_len=10, time_range=10),
+                          np.zeros((1, 3, 1000)))
+        errors, completed = [], []
+        worker.error_signal.connect(errors.append)
+        worker.finished_signal.connect(completed.append)
+        worker.run()
+        self.assertEqual(completed, [])
+        self.assertEqual(len(errors), 1)
+        self.assertRegex(errors[0], r"disp\.time_range=10 s.*5 s")
+        window = SimpleNamespace(show_ccmessage=Mock())
+        with patch('dispy.main.QMessageBox.warning') as warning:
+            MainWindow.show_dispersion_error(window, errors[0])
+        warning.assert_called_once_with(window, 'Dispersion calculation', errors[0])
 
     def test_parameter_units_do_not_change_saved_yaml(self):
         # MainWindow installs GUI output streams; restore the test runner streams.

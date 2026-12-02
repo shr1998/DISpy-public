@@ -37,7 +37,7 @@ yaml = YAML()
 from PyQt5.QtGui import QPixmap, QColor, QPainter
 from PyQt5.QtWidgets import QApplication, QMainWindow, QTableWidgetItem, QFileDialog, QMessageBox, QGraphicsScene, \
     QWidget, QVBoxLayout, QLabel, \
-    QSizePolicy, QPushButton, QTextEdit, QHBoxLayout, QComboBox, QCheckBox, QHeaderView
+    QSizePolicy, QPushButton, QTextEdit, QHBoxLayout, QComboBox, QCheckBox, QHeaderView, QDoubleSpinBox
 from PyQt5.QtCore import Qt, QThread, pyqtSignal, QTimer, QObject, QRunnable, QThreadPool
 import io
 from . import disp_cal
@@ -1671,12 +1671,21 @@ class RawNCFPlotWidget(QWidget):
         self.reset_btn = QPushButton("line")
         self.reset_btn.setCheckable(True)  # 使按钮可切换
         self.reset_btn.setChecked(True)  # 默认启用
+        self.current_data = None
+        self.waveform_gain = QDoubleSpinBox()
+        self.waveform_gain.setRange(0.1, 3.0)
+        self.waveform_gain.setSingleStep(0.1)
+        self.waveform_gain.setValue(0.65)
+        self.waveform_gain.setToolTip("Waveform height relative to the displayed trace spacing")
+        self.waveform_gain.valueChanged.connect(lambda: self._draw_waveforms(keep_view=True))
         self.reset_btn.toggled.connect(self.change_plot)
         self.change_plot(self.reset_btn.isChecked())
         # 设置布局
 
         layout = QVBoxLayout()
         layout.addWidget(self.toolbar)
+        display_controls = QHBoxLayout()
+        layout.addLayout(display_controls)
         layout.addWidget(self.canvas)
         self.setLayout(layout)
         # 创建可切换的按钮（代替复选框）
@@ -1687,18 +1696,17 @@ class RawNCFPlotWidget(QWidget):
 
         # 设置按钮样式（亮/暗模式）
         self._update_button_style(self.toggle_interaction_btn.isChecked())
-        # 添加到工具栏右侧
+        display_controls.addWidget(self.toggle_interaction_btn)
+        display_controls.addWidget(self.reset_btn)
+        gain_label = QLabel("Gain")
+        gain_label.setBuddy(self.waveform_gain)
+        self.waveform_gain.setAccessibleName("Waveform gain")
+        display_controls.addWidget(gain_label)
+        display_controls.addWidget(self.waveform_gain)
+        display_controls.addStretch()
 
-        self.toolbar.addSeparator()
-        self.toolbar.addWidget(self.toggle_interaction_btn)
-        # 添加到工具栏（就在 CUT 按钮旁边）
-        self.toolbar.addWidget(self.reset_btn)
-
-        # 可选：绑定事件
-        self.reset_btn.clicked.connect(self.change_plot)
         # 初始化属性
         self.ax = None
-        self.current_data = None
         self.current_pic_num = None
         self.current_scatter_data = None
         # 连接鼠标事件
@@ -1742,6 +1750,8 @@ class RawNCFPlotWidget(QWidget):
                 }
             """)
             self.reset_btn.setText("IMSHOW")
+        self.waveform_gain.setEnabled(checked)
+        self._draw_waveforms()
 
     def _update_button_style(self, checked):
         """根据按钮状态更新样式（亮/暗）"""
@@ -1781,10 +1791,6 @@ class RawNCFPlotWidget(QWidget):
     def plot(self, cc_data, pic_num, params):
         """更新绘图内容"""
         self.current_pic_num = pic_num
-        self.figure.clear()
-
-        # 创建坐标轴
-        self.ax = self.figure.add_subplot(111)
 
         # 计算坐标轴参数
         dt = 1 / params['samplerate_in_use']
@@ -1793,10 +1799,6 @@ class RawNCFPlotWidget(QWidget):
 
         # 生成坐标轴数据
         r_scale = [tra * dr for tra in range(cc_data.shape[-2])]
-        t_scalef = [i * dt for i in range(
-            -int(params['time_range'] / dt),
-            int(params['time_range'] / dt)
-        )]
         cc = cc_data[int(self.current_pic_num)]
         # st = []
         # stats = {'delta': 0.02}
@@ -1847,66 +1849,71 @@ class RawNCFPlotWidget(QWidget):
         #     int(params['time_range'] / dt) - round(i_sta) - 250:int(
         #         params['time_range'] / dt) + 250 + round(i_sta)] = 0
         self.callback1.emit(seisdata_full)
-        # 提取并标准化数据
-        data_slice = seisdata_full[:,
-                     len_t - int(params['time_range'] / dt):len_t + int(params['time_range'] / dt)]
-        self.current_data = data_slice
-        # self.current_data = np.flip(self.current_data, axis=0)
-        # # 绘制伪彩色图
-        # mesh = self.ax.pcolormesh(t_scalef, r_scale, self.current_data,
-        #                               vmax=1, vmin=-1, cmap='seismic')
-        if self.reset_btn.isChecked():
-            if len(self.current_data) > 100:
-                for j in range(0, len(self.current_data), 2):
-                    if j % 1 == 0:
-                        data = self.current_data[j]
-                        # dist = st[0].stats.sac.dist*1000
-                        # dist = j * 4
-                        dist = r_scale[j]
-                        d_max = max(abs(data))
-                        data_plot = [i * 30 / d_max + dist for i in data]
-                        if j == 2:
-                            self.ax.plot(t_scalef, data_plot, 'red', lw=1.2)
-                            # continue
-                        else:
-                            self.ax.plot(t_scalef, data_plot, 'black', lw=1.2)
-            else:
-                for j in range(0, len(self.current_data)):
-                    if j % 1 == 0:
-                        data = self.current_data[j]
-                        # dist = st[0].stats.sac.dist*1000
-                        # dist = j * 4
-                        dist = r_scale[j]
-                        d_max = max(abs(data)) + 1
-                        data_plot = [i * 3 / d_max + dist for i in data]
-                        # if j <=5:
-                        #     data_plot = [i * 3 / d_max + dist for i in data]
-                        # if j > 5:
-                        #     data_plot = [i * 90 / d_max + dist for i in data]
-                        if j == 2:
-                            self.ax.plot(t_scalef, data_plot, 'red', lw=1.2)
-                            # continue
-                        else:
-                            self.ax.plot(t_scalef, data_plot, 'black', lw=1.2)
+        half_window = max(1, int(params['time_range'] / dt))
+        start = max(0, len_t - half_window)
+        stop = min(seisdata_full.shape[-1], len_t + half_window)
+        if start >= stop:
+            raise ValueError("The requested lag window does not overlap the correlation data.")
+        self.current_data = seisdata_full[:, start:stop]
+        self._plot_time = (np.arange(start, stop) - len_t) * dt
+        self._plot_offsets = np.asarray(r_scale)
+        self._plot_spacing = dr
+        self._plot_dt = dt
+        channel = int(params.get('channel_origin', params.get('b_ch', 0))) + pic_num * int(params['step'])
+        self._plot_title = f'Channel {channel} | Cross-correlation'
+        self._draw_waveforms()
+
+    def _draw_waveforms(self, keep_view=False):
+        if self.current_data is None:
+            return
+
+        view = None
+        if keep_view and self.ax is not None:
+            view = self.ax.get_xlim(), self.ax.get_ylim()
+            self.ax.clear()
         else:
-            # self.ax.imshow(self.current_data, cmap='seismic', aspect='auto')
-            mesh = self.ax.pcolormesh(t_scalef, r_scale[1:], self.current_data[1:],
-                                      cmap='seismic')
+            self.figure.clear()
+            self.ax = self.figure.add_subplot(111)
+        times, offsets = self._plot_time, self._plot_offsets
+        self.ax.axvline(0, color='#84929b', lw=0.7, ls='--', zorder=1.5)
+        if self.reset_btn.isChecked():
+            stride = max(1, (len(offsets) + 79) // 80)
+            # Limit the number of lines, but keep their physical offsets.
+            rows = np.arange(0, len(offsets), stride)
+            traces = self.current_data[rows].astype(float, copy=False)
+            finite = np.isfinite(traces)
+            amplitudes = np.where(finite, np.abs(traces), 0)
+            scale = np.percentile(amplitudes, 99, axis=1, keepdims=True)
+            scale = np.where(scale > 0, scale, amplitudes.max(axis=1, keepdims=True))
+            normalized = np.divide(traces, scale, out=np.zeros_like(traces), where=scale > 0)
+            normalized[~finite] = np.nan
+            gain = self.waveform_gain.value() * stride * self._plot_spacing
+            wiggles = offsets[rows, None] + gain * np.clip(normalized, -1, 1)
+            self.ax.plot(times, wiggles.T, color='#192833', linewidth=0.65)
+            pad = max(self._plot_spacing / 2, gain)
+            self.ax.set_ylim(offsets[0] - pad, offsets[-1] + pad)
+        else:
+            # Leave out the self-correlation when there are other offsets.
+            first = int(len(offsets) > 1)
+            image = np.ma.masked_invalid(self.current_data[first:])
+            amplitudes = np.abs(image.compressed())
+            limit = (float(np.percentile(amplitudes, 99)) or float(amplitudes.max())) if amplitudes.size else 0.0
+            limit = limit or 1.0
+            edges = np.r_[offsets[first:] - self._plot_spacing / 2,
+                          offsets[-1] + self._plot_spacing / 2]
+            time_edges = np.r_[times - self._plot_dt / 2, times[-1] + self._plot_dt / 2]
+            self.ax.pcolormesh(time_edges, edges, image, cmap='RdBu_r',
+                               vmin=-limit, vmax=limit, shading='flat')
+        time_pad = self._plot_dt / 2
+        self.ax.set_xlim(times[0] - time_pad, times[-1] + time_pad)
         self.scatter = None
-        # if self.current_scatter_data:
-        #     # try:
-        #         key = str(pic_num * int(params['step']))
-        #         self.scatter = self.ax.scatter(self.current_scatter_data[:, 0],
-        #                                   self.current_scatter_data[:, 1],
-        #                                   s=10,
-        #                                   c='white',
-        #                                   picker=5)
-        # except KeyError:
-        #     self.current_scatter_data = np.empty((0, 2))
-        # self.figure.colorbar(mesh, ax=self.ax)
-        self.ax.set_xlabel('Time/s', fontsize=12)
-        self.ax.set_ylabel('Distance/m', fontsize=12)
-        self.ax.set_title(f'Channel {self.current_pic_num * int(params["step"])} RAWNCF')
+        self._draw_cut_points()
+        self.ax.set_xlabel('Lag time (s)', fontsize=12)
+        self.ax.set_ylabel('Offset (m)', fontsize=12)
+        self.ax.set_title(self._plot_title)
+        if view is not None:
+            self.ax.set_xlim(view[0])
+            self.ax.set_ylim(view[1])
 
         # 设置刻度字体
         self.ax.tick_params(axis='both', labelsize=10)
@@ -1990,6 +1997,10 @@ class RawNCFPlotWidget(QWidget):
 
     def redraw_plot(self):
         self.callback.emit(self.current_scatter_data)
+        self._draw_cut_points()
+        self.canvas.draw_idle()
+
+    def _draw_cut_points(self):
         if not self.figure.axes:
             return
 
@@ -1999,7 +2010,7 @@ class RawNCFPlotWidget(QWidget):
         if self.scatter:
             self.scatter.remove()
 
-        if len(self.current_scatter_data) > 0:
+        if self.current_scatter_data is not None and len(self.current_scatter_data) > 0:
             self.scatter = ax.scatter(self.current_scatter_data[:, 0],
                                       self.current_scatter_data[:, 1],
                                       s=10,
@@ -2008,9 +2019,6 @@ class RawNCFPlotWidget(QWidget):
         else:
             self.scatter = None
 
-        # 仅更新画布不重建
-        self.canvas.draw_idle()
-
     def save_plot(self, save_path):
         """保存当前绘图"""
         if self.current_data is not None:
@@ -2018,6 +2026,9 @@ class RawNCFPlotWidget(QWidget):
 
     def clear_plot(self):
         """清除绘图"""
+        self.current_data = None
+        self.ax = None
+        self.scatter = None
         self.figure.clear()
         self.canvas.draw()
 
@@ -4277,6 +4288,7 @@ class run_disp(QThread):
     progress_str1 = pyqtSignal(str)
     # progress_str2 = pyqtSignal(str)
     finished_signal = pyqtSignal(str)  # 完成信号
+    error_signal = pyqtSignal(str)
     task_finished = pyqtSignal()
 
     def __init__(self, params, cc_Data):
@@ -4304,9 +4316,11 @@ class run_disp(QThread):
                 disp_cal.cc_fj(self.params, self.ccdata, callback_func, callback_plotdata, callback_str1)
             else:
                 raise ValueError('This method is not finished')
+        except ValueError as exc:
+            self.error_signal.emit(str(exc))
         except Exception as exc:
             traceback.print_exc()
-            self.finished_signal.emit(f'Dispersion calculation failed: {exc}')
+            self.error_signal.emit(f"{type(exc).__name__}: {exc}")
         else:
             self.finished_signal.emit('Work Done!')
         finally:
@@ -5138,11 +5152,15 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             self.thread_disp.progress_str1.connect(self.show_ccmessage)
             # self.thread_disp.task_finished.connect(self.on_task_finished)
             self.thread_disp.finished_signal.connect(self.show_ccmessage)
+            self.thread_disp.error_signal.connect(self.show_dispersion_error)
             self.thread_disp.start()
 
         except Exception as e:
-            QMessageBox.critical(self, 'Error', f'Failed to load file: {e}')
-            print(f'Application error: {e}')
+            self.show_dispersion_error(str(e))
+
+    def show_dispersion_error(self, message):
+        self.show_ccmessage(f'Dispersion calculation failed: {message}')
+        QMessageBox.warning(self, 'Dispersion calculation', message)
 
     # def on_task_finished(self):
     #     self.plot_disp(self.E_allextent)
