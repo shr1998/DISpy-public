@@ -1,49 +1,77 @@
 # Hefei field example: 25 March 2022, 00:00-00:15 UTC (Mendeley Data v1).
-# Original waveforms were acquired at 200 Hz; the public file is already at
-# the paper's working rate of 100 Hz.
+# The public HDF5 is already at the paper's processing rate of 100 Hz.
 cc:
   datatype: H5
   data_path: ./data/DISpy_DAS_20220325_0000_0015.h5
   files_jug: single
-  read_channel_range: [220, 342]  # File columns [start, stop)
-  channel_origin: 620            # Absolute channel at the start of the slice
-  samplerate: 100               # Hz, rate in the public HDF5
-  samplerate_in_use: 100         # Hz, processing rate
-  time_len: 900                 # s, duration of the public HDF5
-  cc_len: 30                    # s per correlation window
-  time_step: 30                 # s between correlation windows
-  time_range: 15                 # s of lag on either side of zero
-  dr: 2.0                       # m between channels
-  b_ch: 0                       # Start index within the selected slice
-  e_ch: 122                     # Exclusive stop within the selected slice
-  c_range: 120                  # Channel intervals, 240 m aperture
-  step: 10                      # Channels between source positions, 20 m
-  freqmin: 2.0                  # Hz
-  freqmax: 40.0                 # Hz
+  shape: DISpy_DAS_20220325_*.h5
+  cc_len: 30      # s per correlation window
+  time_len: 900   # s per input file
+  c_range: 120    # channel intervals, 240 m
+  dr: 2.0         # m between channels
+  step: 10        # channels between source positions
+  outputdir: ./output/hefei-public-15min
+  example_path: ./data/DISpy_DAS_20220325_0000_0015.h5
+  time_step: 30   # s between correlation windows
+  smooth_N: 10    # FFT bins for spectral smoothing
+  freqmin: 2.0    # Hz
+  freqmax: 40.0   # Hz
+  b_ch: 620       # first channel
+  e_ch: 742       # exclusive stop; one extra input channel for the source bound
   freq_norm: rma
-  smooth_N: 10                  # FFT bins for RMA spectral normalization
-  substack: true                # Phase-weighted stacking
+  substack: true
+  meta_flag: false
+  meta_file: /
+  samplerate: 100         # Hz, input waveform rate
+  samplerate_in_use: 100  # Hz, processing rate
   whole_array: false
   files_num: 1
-  meta_flag: false
+  time_range: 15          # s, one-sided lag
   STA: false
-  outputdir: ./output/hefei-public-15min
-
 disp:
-  range: [0, 10]                # Local source range: one gather at channel 620
+  range:          # source range relative to the first computed source
+  - 0
+  - 10
+  fmin: 2.0       # Hz
+  fmax: 40.0      # Hz
+  vmax: 800       # m/s, phase velocity
+  vmin: 150       # m/s, phase velocity
+  dv: 5           # m/s, velocity increment
+  df: 0.1         # Hz, frequency increment
+  dt: 0.01        # s, sample interval
+  cc_len: 30      # s, correlation window length
+  time_range: 15  # s, one-sided lag
+  save_path: false
+  dr: 2.0         # m between channels
+  Part: causal
+  c_range: 120    # channel intervals
   method: Phaseshift
-  Part: causal                  # Positive lag
-  fmin: 2.0                     # Hz
-  fmax: 40.0                    # Hz
-  vmin: 150.0                   # m/s
-  vmax: 800.0                   # m/s
-  dv: 5.0                       # m/s, phase-velocity grid increment
-  dt: 0.01                      # s, sample interval
-  dr: 2.0                       # m between channels
-  cc_len: 30                    # s, correlation window
-  time_range: 15                 # s, one-sided lag
-  c_range: 120                  # Channel intervals
-  step: 10                      # Channels between source positions
-
-# This example reproduces cross-correlation and dispersion, not inversion.
-inv_para: {}
+  step: 10        # channels between source positions
+# Inversion layer table: thickness in km, Vs in m/s, density in g/cm^3.
+# Forward and Brocher relations: Vs and Vp in km/s, density in g/cm^3.
+inv_para:
+  lr: 0.14
+  optimizer: Adam
+  es: 1e-08
+  step_size: 20
+  gamma: 0.82
+  iter_max: 100.0
+  inv_object: vs
+  max_mode: 3
+  vsrange:       # dimensionless multipliers for the initial Vs
+  - 0.9
+  - 1.2
+  inittal_method: Brocher
+  init_model_depth: 60.0  # m, total initial model depth (not layer thickness)
+  model_num: 100
+  retry_bad_channel: true
+  retry_nstart_factor: 1.8     # ratio
+  retry_vsrange_expand: 0.18  # fractional expansion
+  retry_thickness_expand: 0.12  # fractional expansion
+  ls: true
+  device: cuda
+  fmin: 0.01     # Hz
+  fmax: 8        # Hz
+  vmax: 1000     # m/s, phase-velocity limit
+  vmin: 100      # m/s, phase-velocity limit
+  step: 20       # channels between source positions

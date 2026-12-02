@@ -58,7 +58,8 @@ except Exception:
     HAS_PYNVML = False
 from dataclasses import dataclass
 from .h5_auto import (
-    find_data_struct, read_data_compat, resolve_h5_files, validate_h5_sampling, validate_h5_spacing,
+    find_data_struct, migrate_cc_channel_params, read_data_compat, resolve_h5_files,
+    validate_h5_sampling, validate_h5_spacing,
 )
 
 
@@ -698,6 +699,11 @@ def detrend(arr): return signal.detrend(arr, axis=-1)
 def taper(arr): return arr * np.hanning(arr.shape[-1])
 
 
+def _h5_channel_bounds(dataset):
+    first = int(dataset.parent.attrs.get('OriginalChannelStart', 0))
+    return first, first + dataset.shape[1]
+
+
 def cut_cal_data(params, callback_func, callback_plotdata, callback_str, callback_str2, callback_str3, stop_flag):
     """
     load, cut and cal data
@@ -713,6 +719,9 @@ def cut_cal_data(params, callback_func, callback_plotdata, callback_str, callbac
     Returns:
 
     """
+    canonical = migrate_cc_channel_params(params)
+    params.clear()
+    params.update(canonical)
     is_h5 = str(params['datatype']).lower() in ('h5', 'hdf5')
     if is_h5:
         file_list = resolve_h5_files(params['data_path'], params.get('shape') if params['files_jug'] == 'mul' else None)
@@ -720,7 +729,8 @@ def cut_cal_data(params, callback_func, callback_plotdata, callback_str, callbac
             data_struct = finddatastruct(f)
             if not data_struct or f[data_struct].ndim != 2:
                 raise ValueError(f"No two-dimensional waveform dataset found in {file_list[0]}")
-            time_samples, available_channels = f[data_struct].shape
+            time_samples = f[data_struct].shape[0]
+            channel_bounds = _h5_channel_bounds(f[data_struct])
             params_temp = read_data(f, data_struct, para=True, data_temp=False)
         params['samplerate'] = validate_h5_sampling(params, params_temp, time_samples)
         params['dr'] = validate_h5_spacing(params, params_temp)
@@ -779,23 +789,20 @@ def cut_cal_data(params, callback_func, callback_plotdata, callback_str, callbac
     cc_len = params['cc_len']
     single_time_len = params['time_len']
     corr_all_stack = []
-    # free_size = get_memory() / ratio
-    free_size = get_memory()  # 显存空闲（Mb）
     if params['meta_flag']:
         x, y = load_and_project(params['meta_file'])
     if is_h5:
-        read_channel_range = params.get('read_channel_range')
-        if read_channel_range is not None:
-            read_b_ch, read_e_ch = map(int, read_channel_range)
-            if not (0 <= read_b_ch < read_e_ch <= available_channels):
-                raise ValueError(
-                    f"read_channel_range must be within [0, {available_channels}], "
-                    f"got {read_channel_range!r}"
-                )
-            num_sta = read_e_ch - read_b_ch
-        else:
-            read_b_ch, read_e_ch = None, None
-            num_sta = available_channels
+        first, last = channel_bounds
+        b_ch = int(params.get('b_ch', first))
+        e_ch = int(params.get('e_ch', last))
+        if not (first <= b_ch < e_ch <= last):
+            raise ValueError(
+                f"Set b_ch and e_ch within the HDF5 channel bounds [{first}, {last}): "
+                f"got b_ch={b_ch}, e_ch={e_ch} (exclusive stop)."
+            )
+        read_b_ch, read_e_ch = b_ch - first, e_ch - first
+        num_sta = read_e_ch - read_b_ch
+        params.update(b_ch=b_ch, e_ch=e_ch)
         if params_temp.get('starttime') is not None:
             callback_str3(params_temp['starttime'])
     elif params['datatype'] == 'tdms' or params['datatype'] == 'TDMS':
@@ -883,10 +890,8 @@ def cut_cal_data(params, callback_func, callback_plotdata, callback_str, callbac
                     try:
                         validate_h5_sampling(h5_input, metadata, dataset.shape[0])
                         validate_h5_spacing(h5_input, metadata)
-                        if read_b_ch is None and dataset.shape[1] != num_sta:
-                            raise ValueError(f"Expected {num_sta} channels, found {dataset.shape[1]}.")
-                        if read_e_ch is not None and read_e_ch > dataset.shape[1]:
-                            raise ValueError(f"Requested channel range exceeds {dataset.shape[1]} channels.")
+                        if _h5_channel_bounds(dataset) != channel_bounds:
+                            raise ValueError("Channel numbering or channel count differs across HDF5 files.")
                         expected = round(h5_input['time_len'] * h5_input['samplerate'])
                         if dataset.shape[0] != expected:
                             raise ValueError(
@@ -899,10 +904,7 @@ def cut_cal_data(params, callback_func, callback_plotdata, callback_str, callbac
                         for key, value in metadata.items():
                             if key.endswith('_warning') and not value.startswith("No waveform sampling rate"):
                                 callback_str(f"{file_t}: {value}")
-                    if read_b_ch is None:
-                        data = dataset[:]
-                    else:
-                        data = dataset[:, read_b_ch:read_e_ch]
+                    data = dataset[:, read_b_ch:read_e_ch]
                     data = np.array(data).transpose()
                     # 向量化滤波和下采样
                     if decimation_h5 > 1:
@@ -1073,7 +1075,9 @@ def cut_cal_data(params, callback_func, callback_plotdata, callback_str, callbac
             dataS, trace_stdS = numba_process1(data_all, all_stdS)
             e1 = time.time()
             print('pre_lost:{%f}' % (e1 - e))
-        callback_str('Calculating cross-correlation...')
+        cc_device = torch.device('cuda') if torch.cuda.is_available() else None
+        backend = 'PyTorch CUDA' if cc_device is not None else 'NumPy CPU'
+        callback_str(f'Calculating cross-correlation ({backend})...')
         callback_func(int(round(preprocess_progress)))
         sou_ind = np.zeros((trace_stdS.shape[0], trace_stdS.shape[1]))
         for i in range(len(trace_stdS)):
@@ -1084,19 +1088,19 @@ def cut_cal_data(params, callback_func, callback_plotdata, callback_str, callbac
             return
         corr_all_t = corrs_cor(
             dataS,
-            params,
+            dict(params, b_ch=0, e_ch=num_sta) if is_h5 else params,
             sou_ind,
             callback_func,
             progress_start=preprocess_progress,
             progress_end=correlation_end,
+            device=cc_device,
         )
         callback_func(int(round(correlation_end)))
         e2 = time.time()
         print('cc_lost:{%f}' % (e2 - e1))
         # print(corr_all_t)
-        numpy_backend = (not _cuda_is_available()) or (_cuda_major_version() >= 12)
         if corr_all_t[0].shape[-1] != params['samplerate_in_use'] * params['cc_len']:
-            corr_array = np.asarray(corr_all_t) if numpy_backend else cp.asnumpy(cp.array(corr_all_t))
+            corr_array = np.asarray(corr_all_t)
             corr_all_t = signal.decimate(
                 corr_array,
                 int(corr_all_t[0].shape[-1] * 2 / (
@@ -1127,39 +1131,20 @@ def cut_cal_data(params, callback_func, callback_plotdata, callback_str, callbac
         #     write_single_h5(f'/cluster/datapool2/songhr/UI_FIG/com_hzdd/cc_ui_cc_410{il}.h5', data_temp2save, params)
         #     print(il)
         if il == 0 and idx == 0:
-            if numpy_backend:
-                corr_all = np.expand_dims(np.asarray(corr_all_t), axis=-2)
-            else:
-                corr_all = cp.expand_dims(cp.array(corr_all_t), axis=-2)
+            corr_all = np.expand_dims(np.asarray(corr_all_t), axis=-2)
             corr_all_stack = corr_all
         else:
             if os.path.exists(params['outputdir'] + f'/cc.h5') and temp == 0:
-                corr_all_stack, _ = np.array(read_single_h5(params['outputdir'] + f'/cc.h5'))
-                if numpy_backend:
-                    corr_all_stack = np.expand_dims(np.asarray(corr_all_stack), axis=-2)
-                else:
-                    corr_all_stack = cp.expand_dims(cp.array(corr_all_stack), axis=-2)
+                corr_all_stack, _ = read_single_h5(params['outputdir'] + '/cc.h5')
+                corr_all_stack = np.expand_dims(np.asarray(corr_all_stack), axis=-2)
                 temp = 1
-            if numpy_backend:
-                corr_all = np.concatenate(
-                    (corr_all_stack, np.expand_dims(np.asarray(corr_all_t), axis=-2)),
-                    axis=-2,
-                )
-                corr_all_stack = np.mean(corr_all, axis=-2, keepdims=True)
-            else:
-                corr_all = cp.concatenate(
-                    (corr_all_stack, cp.expand_dims(cp.array(corr_all_t), axis=-2)),
-                    axis=-2,
-                )
-                for sor in range(len(corr_all)):
-                    corr_all_stack[sor] = cp.expand_dims(
-                        linear_stack_gpu(corr_all[sor]), axis=-2
-                    )
-        # callback_plotdata(np.array(cp.array(corr_all_t).get()))
-        if numpy_backend:
-            callback_plotdata(np.squeeze(corr_all_stack, axis=-2))
-        else:
-            callback_plotdata(np.array(cp.squeeze(corr_all_stack, axis=-2).get()))
+            corr_all = np.concatenate(
+                (corr_all_stack, np.expand_dims(np.asarray(corr_all_t), axis=-2)),
+                axis=-2,
+            )
+            corr_all_stack = np.mean(corr_all, axis=-2, keepdims=True)
+        data_temp2save = np.squeeze(corr_all_stack, axis=-2)
+        callback_plotdata(data_temp2save)
 
         # del x
         # del y
@@ -1167,10 +1152,6 @@ def cut_cal_data(params, callback_func, callback_plotdata, callback_str, callbac
         del corr_all_t
 
         callback_func(int(round(batch_end)))
-        if numpy_backend:
-            data_temp2save = np.squeeze(corr_all_stack, axis=-2)
-        else:
-            data_temp2save = np.array(cp.squeeze(corr_all_stack, axis=-2).get())
         ncf_dir = os.path.join(params['outputdir'], 'NCF')
         os.makedirs(ncf_dir, exist_ok=True)
         write_single_h5(os.path.join(ncf_dir, 'cc2.h5'), data_temp2save, params=params)
@@ -1195,9 +1176,7 @@ def cut_cal_data(params, callback_func, callback_plotdata, callback_str, callbac
         _free_gpu_pool()
         idx += 1
     callback_func(100)
-    if (not _cuda_is_available()) or (_cuda_major_version() >= 12) or isinstance(corr_all_stack, np.ndarray):
-        return np.squeeze(corr_all_stack, axis=-2)
-    return cp.squeeze(corr_all_stack, axis=-2)
+    return np.squeeze(corr_all_stack, axis=-2)
 
 
 def calculate_chunk_size(data_shape, dtype_size=4, safety_margin=0.2):
@@ -1365,152 +1344,94 @@ def _corrs_cor_numpy(data_all, params, sou_ind, callback_func,
     return results
 
 
-def corrs_cor(
-        data_all,
-        cal_params,
-        sou_ind,
-        callback_func,
-        progress_start=35.0,
-        progress_end=95.0,
-):
-    if (not _cuda_is_available()) or (_cuda_major_version() >= 12):
-        return _corrs_cor_numpy(
-            data_all, cal_params, sou_ind, callback_func,
-            progress_start, progress_end,
-        )
+def _analytic_correlation_torch(first, second):
+    corr = first.conj() * second
+    nfft = corr.shape[-1]
+    half = nfft // 2
+    low = corr[..., :half]
+    low.sub_(low.mean(dim=-1, keepdim=True))
+    corr[..., 0] = 0
+    if nfft % 2 == 0:
+        # The CCF has zero DC/Nyquist and Hermitian symmetry. Doubling its
+        # positive bins gives the analytic trace in a single inverse FFT.
+        corr[..., 1:half] *= 2
+        corr[..., half:] = 0
+        analytic = torch.fft.ifft(corr)
+    else:
+        corr[..., -half + 1:] = corr[..., 1:half].conj().flip(-1)
+        corr[..., half] = 0
+        real_corr = torch.fft.ifft(corr).real
+        analytic_bins = torch.fft.fft(real_corr)
+        analytic_bins[..., 1:half + 1] *= 2
+        analytic_bins[..., half + 1:] = 0
+        analytic = torch.fft.ifft(analytic_bins)
+    return torch.fft.ifftshift(analytic, dim=-1)
 
-    c_range = cal_params['c_range']
-    step = cal_params['step']
-    corr_all = []
-    # corr_all_t = []
-    # corr_temp_stacked = []
-    # if data_all.ndim <= 2:
-    #     data_all = cp.expand_dims(data_all, axis=1)
-    Nfft = data_all.shape[-1]
-    global_results = []
-    sou_ind_t = np.empty_like(sou_ind)
-    Nfft2 = Nfft // 2
-    # correlation_matrix_1 = cp.ones((c_range + 1, data_all.shape[-2]))
-    # correlation_matrix_2 = cp.ones((c_range + 1, data_all.shape[-2]))
-    # if not os.path.exists('./data.dat'):
-    #     data_mmap = prepare_memmap(data_all)
-    # else:
-    #     data_mmap = np.memmap('data.dat', dtype='float32', mode='r', shape=data_all.shape)
-    source_indices = list(range(
-        int(cal_params['b_ch']),
-        int(cal_params['e_ch']) - c_range - 1,
-        step,
-    ))
-    total_sources = max(len(source_indices), 1)
-    with cp.cuda.Stream() as main_stream:
-        main_stream.synchronize()  # 确保计算完成
 
-        # 动态计算初始分块大小（假设 calculate_chunk_size 已定义）
-    chunk_size = calculate_chunk_size((1000, data_all.shape[1], data_all.shape[2]))
-    current_chunk = 0
-    while current_chunk * chunk_size < len(data_all):
-        start = current_chunk * chunk_size
-        end = start + chunk_size
+def _unit_phase_torch(analytic):
+    phase = torch.angle(analytic)
+    phase.masked_fill_(analytic == 0, 0)
+    return torch.polar(torch.ones_like(phase), phase)
 
-        # 用默认流进行数据加载（同步方式，但在流上下文中）
-        with cp.cuda.Stream() as stream:
-            data_block = cp.asarray(data_all[start:end])
-            # 在当前流下执行数据处理
-            results = []
-            for source_number, i in enumerate(source_indices):
-                print(i)
-                # if cal_params['STA']:
 
-                fraction = (source_number + 1) / total_sources
-                progress = progress_start + (progress_end - progress_start) * fraction
-                callback_func(int(round(progress)))
-                for it in range(i, i + c_range + 1):
-                    # sou_ind[it] = np.intersect1d(sou_ind[i], sou_ind[it])
-                    sou_ind_t[it] = sou_ind[i] * sou_ind[it]
-                # 获取当前窗口数据
-                window = data_block[i:i + c_range + 1]
-                # window = data_block
-                # 数据标准化：先计算绝对值，再通过 moving_ave_cov 计算平滑因子
-                # abs_data = cp.abs(window)
-                # norm_factor = moving_ave_cov(abs_data, cal_params['smooth_N'])
-                # window /= norm_factor
+def _corrs_cor_torch(data_all, params, sou_ind, callback_func,
+                     progress_start, progress_end, device):
+    """Use CUDA for the repeated inverse FFT and phase-weighted stacks."""
+    aperture = int(params['c_range'])
+    sources = range(int(params['b_ch']), int(params['e_ch']) - aperture - 1,
+                    int(params['step']))
+    nfft = data_all.shape[-1]
+    # Bound the temporary complex arrays, including cuFFT workspace headroom.
+    budget = 128 * 1024 ** 2
+    if device.type == 'cuda':
+        budget = min(budget, torch.cuda.mem_get_info(device)[0] // 8)
+    pair_bytes = data_all.shape[1] * nfft * np.dtype(np.complex128).itemsize
+    pair_block = max(1, budget // pair_bytes)
+    results = []
 
-                # FFT 计算
-                window = suppress_resonances_in_spectra(window, smooth_win=11, thresh_mult=3, expand_bins=2)
-                FFTRawSign = cp.fft.fft(window, Nfft)
-                # 释放 data_norm 内存
-                del window
-                cp.get_default_memory_pool().free_all_blocks()
+    for index, source in enumerate(sources):
+        callback_func(int(round(progress_start + (progress_end - progress_start)
+                                * (index + 1) / len(sources))))
+        window = np.asarray(data_all[source:source + aperture + 1], dtype=np.float64)
+        window = _suppress_resonances_numpy(window)
+        spectra = _whiten_spectra_numpy(np.fft.fft(window, axis=-1), params)
+        spectra = torch.from_numpy(spectra).to(device)
+        valid = torch.as_tensor(sou_ind[source] * sou_ind[source:source + len(spectra)],
+                                dtype=torch.float64, device=device)
+        stacks = torch.empty((len(spectra), nfft), dtype=torch.float64, device=device)
 
-                # 噪声处理（假设 noise_processing 在 GPU 上运行）
-                receiver_white = noise_processing(cal_params, FFTRawSign)
-                del FFTRawSign
-                # abs_data
-                cp.get_default_memory_pool().free_all_blocks()
-                # 交叉相关计算
-                if cal_params['substack']:
-                    # receiver_white = cp.fft.ifft(receiver_white)[:,:,::-1]
-                    # corr_temp = cross_convolve_with_first_station(receiver_white)
-                    receiver_white *= cp.array(sou_ind_t[i:i + c_range + 1, :, cp.newaxis])
-                    # corr_temp = xcorr(receiver_white, Nfft2, i)
-                    corr_temp = xcorr_by_offset_concat_seg_chunk(receiver_white, Nfft2)
-                    corr_temp = pws_time_domain_list(corr_temp)
-                    # corr_temp = xcoherence(receiver_white, Nfft2, i)
-                    # 利用广播：对当前窗口对应的 sou_ind_t 分块进行乘法
-                    # 假设 sou_ind_t 的形状能通过索引 [i:i+c_range+1, :, cp.newaxis] 得到正确的广播结果
-                    # corr_temp *= sou_ind_t[i:i + c_range + 1, :, cp.newaxis]
-                    corr_temp = cp.asarray(corr_temp)
-                    # corr_temp *= cp.array(sou_ind_t[i:i + c_range + 1, :, cp.newaxis])
-                    ##cc_save
-                    # if not hasattr(corrs_cor, "has_run"):
-                    #     corr_temp_s = np.array(cp.array(corr_temp).get())
-                    #     write_single_h5(f'/cluster/datapool2/songhr/alltimeccfiles_pws/cc_all.h5', corr_temp_s,
-                    #                     cal_params
-                    #                     )
-                    #     corrs_cor.has_run = True  # 设置标志位
+        if params['substack']:
+            spectra.mul_(valid[..., None])
+            for offset in range(len(spectra)):
+                pairs = len(spectra) - offset
+                corr_sum = torch.zeros_like(stacks[0])
+                phase_sum = torch.zeros(nfft, dtype=spectra.dtype, device=device)
+                for begin in range(0, pairs, pair_block):
+                    stop = min(pairs, begin + pair_block)
+                    analytic = _analytic_correlation_torch(
+                        spectra[begin:stop], spectra[begin + offset:stop + offset])
+                    corr_sum += analytic.real.sum(dim=(0, 1))
+                    phase_sum += _unit_phase_torch(analytic).sum(dim=(0, 1))
+                count = pairs * spectra.shape[1]
+                stacks[offset] = (corr_sum / count) * (phase_sum / count).abs().square()
+        else:
+            for begin in range(0, len(spectra), pair_block):
+                stop = min(len(spectra), begin + pair_block)
+                analytic = _analytic_correlation_torch(spectra[0], spectra[begin:stop])
+                analytic.mul_(valid[begin:stop, :, None])
+                coherence = _unit_phase_torch(analytic).mean(dim=1).abs().square()
+                stacks[begin:stop] = analytic.real.mean(dim=1) * coherence
+        results.append(stacks.cpu().numpy())
+    return results
 
-                    # correlation_matrix_1[1:] = vectorized_3d_corr(
-                    #     corr_temp[1:, :, int(corr_temp.shape[-1] / 2) + 10:int(corr_temp.shape[-1] / 2) + 6 + 150],
-                    #     corr_temp[:-1, :, int(corr_temp.shape[-1] / 2) + 10:int(corr_temp.shape[-1] / 2) + 6 + 150])
-                    # correlation_matrix_2[2:] = vectorized_3d_corr(
-                    #     corr_temp[2:, :, int(corr_temp.shape[-1] / 2) + 10:int(corr_temp.shape[-1] / 2) + 6 + 150],
-                    #     corr_temp[:-2, :, int(corr_temp.shape[-1] / 2) + 10:int(corr_temp.shape[-1] / 2) + 6 + 150])
-                    # correlation_matrix_2[correlation_matrix_2 > 0.6] = 1
-                    # correlation_matrix_2[correlation_matrix_2 <= 0.6] = 0
-                    # correlation_matrix_1[correlation_matrix_1 > 0.75] = 1
-                    # correlation_matrix_1[correlation_matrix_1 <= 0.75] = 0
-                    # correlation_matrix_2 = cp.nan_to_num(correlation_matrix_2, nan=0.0)
-                    # correlation_matrix_1 = cp.nan_to_num(correlation_matrix_1, nan=0.0)
-                    # # correlation_matrix = cp.multiply(correlation_matrix_1, correlation_matrix_2)
-                    # correlation_matrix = correlation_matrix_1+correlation_matrix_2
-                    # corr_temp = correlation_matrix[..., cp.newaxis]*corr_temp
-                    # if i == 800:
-                    #     data_temp2save = np.array(cp.array(corr_temp[:, :, ::10]).get())
-                    #     write_single_h5(f'/cluster/datapool2/songhr/stack_slc/cc_800_{temp_s}.h5', data_temp2save)
-                    # result = pws_time_domain_new(corr_temp)
-                    # result = linear_stack_gpu(corr_temp)
-                    results.append(corr_temp)
 
-                else:
-                    corr_temp = xcorr(receiver_white, Nfft2, i)
-                    corr_temp *= cp.array(sou_ind_t[i:i + c_range + 1, :, cp.newaxis])
-                    corr_temp = cp.asarray(corr_temp)
-                    result = pws_time_domain_new(corr_temp)
-                    # result = linear_stack_gpu(corr_temp)
-                    results.append(result)
-
-                del receiver_white
-                cp.get_default_memory_pool().free_all_blocks()
-
-            # 同步等待当前流完成所有操作
-            stream.synchronize()
-            global_results.extend(results)
-            # # 异步写回 CPU 内存
-            # cpu_results = [cp.asnumpy(r) for r in results]
-
-        current_chunk += 1
-        del data_block, results
-    return global_results
+def corrs_cor(data_all, cal_params, sou_ind, callback_func,
+              progress_start=35.0, progress_end=95.0, device=None):
+    if device is not None:
+        return _corrs_cor_torch(data_all, cal_params, sou_ind, callback_func,
+                               progress_start, progress_end, device)
+    return _corrs_cor_numpy(data_all, cal_params, sou_ind, callback_func,
+                            progress_start, progress_end)
 
 
 def fft_convolve_cupy(x, y):

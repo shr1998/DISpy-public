@@ -112,7 +112,7 @@ The root [`example.yaml`](example.yaml) is ready to use without editing.
    **Browse** if it is not already selected, and click **Paraload**.
 2. Click **Run CC**. To view the resulting gather, enter channel `620` and click **Plot**.
 3. In the dispersion panel, click **Para load**, select **Phaseshift**, and
-   click **Run DISP**.
+   click **Run DISP**. Enter channel `620` in that panel and click **Plot**.
 
 This example produces one 240 m gather and its phase-shift dispersion
 image using the paper's processing parameters. It uses the public
