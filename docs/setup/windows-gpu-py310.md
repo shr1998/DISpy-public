@@ -190,8 +190,10 @@ physical unit. The labels do not convert values.
 - `cc.time_len` (duration per file), `cc_len`, `time_step`, `time_range`
   and `disp.dt` are in seconds. Frequencies and `disp.df` are in Hz.
   `dr` is in meters; `c_range` and `step` are counts in channels, not meters.
-  `b_ch`, `e_ch`, `read_channel_range`, `channel_origin` and `disp.range`
-  are channel indices. `smooth_N` is measured in FFT bins.
+  Use `b_ch` and `e_ch` for the input channel bounds (`e_ch` is exclusive).
+  For a waveform group with `OriginalChannelStart`, use the original channel
+  numbers; otherwise, use zero-based file indices. `disp.range` is relative
+  to the first computed source. `smooth_N` is measured in FFT bins.
 - Dispersion phase velocity, `vmin`, `vmax`, and `dv` are in m/s.
   `inv_para.init_model_depth` is in meters. The inversion layer table
   uses thickness in km, Vs in m/s, and density in g/cm³. The forward
@@ -211,7 +213,8 @@ needed; do not download the full day for this check.
 [`example.yaml`](../../example.yaml), and click **Paraload** and **Run CC**.
 Enter `620` and click **Plot** to see the CCF gather. Click **Para load**
 in the dispersion panel, select **Phaseshift**, and click **Run DISP**.
-No YAML edits are needed when the file is in the expected location.
+Enter `620` in the dispersion panel and click **Plot**. No YAML edits are
+needed when the file is in the expected location.
 
 **Command line:** From the repository root, run:
 
@@ -248,3 +251,7 @@ No U-Net checkpoint, proprietary source, or original 200 Hz waveform is
 needed. This verifies the public HDF5-to-dispersion chain under the Windows
 GPU installation profile. It does not reproduce the full-day section,
 verify inversion, or benchmark GPU speed.
+
+The correlation log reports **PyTorch CUDA** when the repeated FFTs and
+phase-weighted stacks run on an available GPU, or **NumPy CPU** when CUDA
+is unavailable to PyTorch.

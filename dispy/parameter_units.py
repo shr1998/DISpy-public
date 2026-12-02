@@ -1,7 +1,7 @@
 """Display units for configuration parameters; values are never converted here."""
 
 _GEOMETRY = {"dr": "m", "step": "channels", "c_range": "channels",
-             "channel_origin": "channel index", "channel_spacing_m": "m",
+             "channel_spacing_m": "m",
              "source_step_channels": "channels", "c_range_channels": "channels"}
 _SAMPLING = {"samplerate": "Hz", "samplerate_in_use": "Hz", "samplerate_in_use_hz": "Hz",
              "dt": "s", "delta": "s", "delta_s": "s"}
@@ -13,7 +13,7 @@ PARAMETER_UNITS = {
         **_GEOMETRY, **_SAMPLING, **_WINDOWS,
         "time_len": "s", "time_step": "s", "freqmin": "Hz", "freqmax": "Hz",
         "smooth_N": "FFT bins", "b_ch": "channel index", "e_ch": "channel index",
-        "read_channel_range": "channel index", "files_num": "files",
+        "files_num": "files",
     },
     "disp": {
         **_GEOMETRY, **_SAMPLING, **_WINDOWS, **_DISPERSION_LIMITS,

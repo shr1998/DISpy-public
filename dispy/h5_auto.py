@@ -250,6 +250,20 @@ def resolve_h5_config_paths(params, config_path):
             params[key] = str(base / Path(val).expanduser())
 
 
+def migrate_cc_channel_params(params):
+    """Hide retired YAML/CCF fields while preserving their channel numbers."""
+    params = dict(params)
+    columns = params.pop('read_channel_range', None)
+    origin = params.pop('channel_origin', None)
+    if origin is None and columns is not None:
+        origin = columns[0]
+    if origin is not None:
+        for key in ('b_ch', 'e_ch'):
+            if key in params:
+                params[key] = int(params[key]) + int(origin)
+    return params
+
+
 def _normalized_name(name):
     return re.sub(r"[ _-]", "", name.lower())
 

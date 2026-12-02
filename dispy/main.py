@@ -63,7 +63,7 @@ from .dispersion_centerline import (
     order_centerlines_by_min_frequency,
 )
 from .dispersion_params import CC_DATA_PARAMETER_KEYS, resolve_dispersion_params
-from .h5_auto import resolve_h5_config_paths, resolve_h5_files
+from .h5_auto import migrate_cc_channel_params, resolve_h5_config_paths, resolve_h5_files
 from .parameter_units import PARAMETER_UNITS
 
 warnings.filterwarnings("ignore", category=DeprecationWarning)
@@ -1865,7 +1865,7 @@ class RawNCFPlotWidget(QWidget):
         self._plot_offsets = np.asarray(r_scale)
         self._plot_spacing = dr
         self._plot_dt = dt
-        channel = int(params.get('channel_origin', params.get('b_ch', 0))) + pic_num * int(params['step'])
+        channel = int(params.get('b_ch', 0)) + pic_num * int(params['step'])
         self._plot_title = f'Channel {channel} | Cross-correlation'
         self._draw_waveforms()
 
@@ -2199,12 +2199,13 @@ class InteractiveDispPlot(QWidget):
             ax.set_ylim(prev_ylim)
         station_range = params.get('range', (0, len(E_all) * step))
         try:
-            start_sta = int(np.ceil(float(station_range[0])))
+            start_sta = max(0, int(np.ceil(float(station_range[0]) / step)))
         except (TypeError, ValueError, IndexError):
             start_sta = 0
         ax.set_xlabel('Frequency[Hz]', fontsize=12)
         ax.set_ylabel('Phase Vel.[m/s]', fontsize=12)
-        ax.set_title(f'Channel {pic_num * step + start_sta} Disp')
+        channel = int(params.get('b_ch', 0)) + (pic_num + start_sta) * step
+        ax.set_title(f'Channel {channel} Disp')
 
         self.figure.tight_layout()
         self.canvas.draw()
@@ -4747,7 +4748,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                         if key not in previous_file_params
                     }
                 self.cc_file_path = file_path
-                self.cc_file_params = dict(loaded_params or {})
+                self.cc_file_params = migrate_cc_channel_params(loaded_params or {})
                 self.params_disp_1T = self.cc_file_params
                 if self.params is None:
                     self.params = {}
@@ -4922,7 +4923,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         try:
             self.disp_plot.current_scatter_data = None
             self.pic_num = self.pic_num - 1
-            self.picchose_disp.setText(str(int(self.pic_num * self.params['step'])))  # 同步显示框
+            self.picchose_disp.setText(str(self._disp_source_channel(self.pic_num)))
             self.plot_disp(self.E_allextent)
         except Exception as e:
             QMessageBox.critical(self, 'Error', f'Failed to load file: {e}')
@@ -4932,7 +4933,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         try:
             self.disp_plot.current_scatter_data = None
             self.pic_num = self.pic_num + 1
-            self.picchose_disp.setText(str(int(self.pic_num * self.params['step'])))  # 同步显示框
+            self.picchose_disp.setText(str(self._disp_source_channel(self.pic_num)))
             self.plot_disp(self.E_allextent)
         except Exception as e:
             QMessageBox.critical(self, 'Error', f'Failed to load file: {e}')
@@ -5317,12 +5318,15 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         print("Thread finished!")
         self.ccrun.setEnabled(True)  # 重新启用按钮
 
+    def _disp_source_channel(self, index):
+        return int(self.params.get('b_ch', 0)) + index * int(self.params_disp['step'])
+
     def plot_disp(self, E_allextent):
         try:
             # self.disp_scene.clear()
             self.params_disp['range'] = np.array(list(self.params_disp['range']))
-            start_sta = int(np.ceil(self.params_disp['range'][0] / self.params_disp['step']))
-            end_sta = int(np.floor(self.params_disp['range'][1] / self.params_disp['step']))
+            step = int(self.params_disp['step'])
+            start_sta = max(0, int(np.ceil(self.params_disp['range'][0] / step)))
             self.E_all, self.extent = E_allextent
 
             # 如果用户没有选择特定图像
@@ -5336,18 +5340,21 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 # 如果用户选择了特定图像
                 try:
                     # 计算图像索引
-                    pic_num = int(int(self.picchose_disp.text()) / int(self.params['step']))
+                    channel = int(self.picchose_disp.text())
+                    pic_num, remainder = divmod(channel - self._disp_source_channel(0), step)
                 except ValueError:
                     print("Invalid input. Enter a valid number.")
                     return
-                self.pic_num = pic_num
                 self.disp_temp = []
                 self.annotations = []
                 # 生成并显示图像
-                if not (start_sta <= self.pic_num < end_sta):
-                    QMessageBox.critical(self, 'Error', 'Choose a number within the available range.')
+                if remainder or not (start_sta <= pic_num < start_sta + len(self.E_all)):
+                    first = self._disp_source_channel(start_sta)
+                    last = self._disp_source_channel(start_sta + len(self.E_all) - 1)
+                    QMessageBox.critical(self, 'Error', f'Enter a computed channel: {first} to {last}, step {step}.')
                     return
-                self.generate_and_display_single_image(self.pic_num - start_sta)
+                self.pic_num = pic_num
+                self.generate_and_display_single_image(pic_num - start_sta)
 
         except Exception as e:
 
@@ -5382,7 +5389,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             E_all=self.E_all,
             disp_temp_all=self.disp_temp_all,
             pic_num=pic_num,
-            params=self.params_disp,
+            params=dict(self.params_disp, b_ch=self._disp_source_channel(0)),
             extent=self.extent
         )
 
@@ -5400,7 +5407,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             step = int(self.params['step'])
             if step <= 0:
                 raise ValueError("Channel step must be positive.")
-            origin = int(self.params.get('channel_origin', self.params['b_ch']))
+            origin = int(self.params['b_ch'])
             index = (channel - origin) // step
             last = origin + step * (len(array) - 1)
             if not origin <= channel <= last:
@@ -5451,7 +5458,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                     data = yaml.load(f)  # 兼容旧版本
 
             self.params_all = data
-            self.params = self.params_all.get("cc", {}).copy()
+            self.params_all["cc"] = migrate_cc_channel_params(self.params_all.get("cc", {}))
+            self.params = self.params_all["cc"].copy()
             resolve_h5_config_paths(self.params, file_path)
             if self.cc_file_params:
                 self.params.update(self.cc_file_params)

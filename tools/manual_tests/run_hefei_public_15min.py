@@ -71,13 +71,13 @@ def main():
                duration_s=900, start_utc=str(meta.get("starttime")), end_utc=str(meta.get("endtime")))
 
         stage, started = "cross_correlation", time.perf_counter()
-        import cupy as cp
+        import torch
         from dispy import utillis_new_gpu as cc
 
         params.update(data_path=str(args.data_file.resolve()), outputdir=str(output))
         messages, outputs = [], []
-        props = cp.cuda.runtime.getDeviceProperties(cp.cuda.Device().id)
-        report["device"] = props["name"].decode()
+        cuda = torch.cuda.is_available()
+        report["device"] = torch.cuda.get_device_name() if cuda else "CPU"
 
         def log_message(message):
             messages.append(message)
@@ -90,8 +90,8 @@ def main():
         require(ncf.shape == (1, 121, 3000) and np.isfinite(ncf).all() and np.any(ncf),
                 "NCF is empty or has an unexpected shape.")
         np.testing.assert_array_equal(ncf, outputs[0])
-        passed(shape=list(ncf.shape), correlation_windows=30, source_channel=620,
-               backend="NumPy compatibility" if props["major"] >= 12 else "CuPy",
+        passed(shape=list(ncf.shape), correlation_windows=30, source_channel=params["b_ch"],
+               backend="PyTorch CUDA" if cuda else "NumPy CPU",
                hdf5="NCF/cc2.h5")
 
         stage, started = "phase_shift", time.perf_counter()

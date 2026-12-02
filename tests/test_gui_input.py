@@ -97,12 +97,26 @@ class GuiInputTests(unittest.TestCase):
         self.assertEqual(Path(cc['data_path']), expected_file)
         self.assertEqual((cc['samplerate'], cc['samplerate_in_use'], cc['time_len']), (100, 100, 900))
         self.assertEqual((cc['cc_len'], cc['time_step'], cc['time_range']), (30, 30, 15))
-        self.assertEqual((cc['read_channel_range'], cc['channel_origin']), ([220, 342], 620))
+        self.assertEqual((cc['b_ch'], cc['e_ch']), (620, 742))
+        self.assertNotIn('read_channel_range', cc)
+        self.assertNotIn('channel_origin', cc)
         self.assertEqual((cc['dr'] * cc['c_range'], cc['dr'] * cc['step']), (240, 20))
         self.assertEqual((cc['freq_norm'], cc['substack']), ('rma', True))
         self.assertEqual((disp['method'], disp['Part'], disp['range']), ('Phaseshift', 'causal', [0, 10]))
         self.assertEqual((disp['fmin'], disp['fmax'], disp['vmin'], disp['vmax'], disp['dv']),
                          (2.0, 40.0, 150.0, 800.0, 5.0))
+
+    def test_example_dispersion_uses_absolute_channel(self):
+        with patch("sys.stdout"), patch("sys.stderr"):
+            window = MainWindow()
+        self.addCleanup(window.close)
+        window.load_params()
+        window.load_params_disp()
+        window.picchose_disp.setText('620')
+        with patch('dispy.main.QMessageBox.critical') as error:
+            window.plot_disp((np.ones((1, 5, 5)), [2, 40, 150, 800]))
+        error.assert_not_called()
+        self.assertEqual(window.disp_plot.figure.axes[0].get_title(), 'Channel 620 Disp')
 
     def test_parameter_units_do_not_change_saved_yaml(self):
         # MainWindow installs GUI output streams; restore the test runner streams.
@@ -144,7 +158,7 @@ class GuiInputTests(unittest.TestCase):
     def test_plot_rejects_bad_inputs_and_accepts_absolute_channel(self):
         data = np.ones((3, 4, 20))
         window = SimpleNamespace(
-            params={"channel_origin": 400, "step": 10, "b_ch": 0},
+            params={"step": 10, "b_ch": 400},
             picchose=Mock(),
             cc_plot=Mock(),
         )

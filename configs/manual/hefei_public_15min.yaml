@@ -9,8 +9,6 @@ cc:
   datatype: H5
   data_path: ../../data/DISpy_DAS_20220325_0000_0015.h5
   files_jug: single
-  read_channel_range: [220, 342]
-  channel_origin: 620
   samplerate: 100
   samplerate_in_use: 100
   time_len: 900
@@ -18,8 +16,8 @@ cc:
   time_step: 30
   time_range: 15
   dr: 2.0
-  b_ch: 0
-  e_ch: 122
+  b_ch: 620
+  e_ch: 742
   c_range: 120
   step: 10
   freqmin: 2.0
