@@ -96,6 +96,7 @@ def invert_surf96_adaptive_mc(
     inv_object="vs",
     d_low_bound=None,
     d_up_bound=None,
+    stop_flag=None,
 ):
     if str(inv_object).lower() == "vsandd":
         return invert_surf96_vsandd_mc(
@@ -115,39 +116,39 @@ def invert_surf96_adaptive_mc(
             init_scale=init_scale,
             scale_decay=scale_decay,
             inv_object=inv_object,
+            stop_flag=stop_flag,
         )
 
     rng = np.random.default_rng()
 
     res_cb = ResidualCallback()
 
+    base_model = np.asarray(initial_model, dtype=float).copy()
+    low_arr = np.asarray(low_bound, dtype=float)
+    up_arr = np.maximum(np.asarray(up_bound, dtype=float), low_arr + 1e-4)
+    base_model = np.clip(base_model, low_arr, up_arr)
+
     best = {
         "loss": np.inf,
-        "model": initial_model.copy(),
+        "model": base_model.copy(),
         "res": None,
         "thickness": None,
         "inv_object": inv_object,
     }
-    base_model = initial_model.copy()
-    scale = init_scale
-    # thickness = np.full(20, 4.0)  # 姣忓眰鍘氬害 m
-    # vs = np.array([240] * 5 + [420] * 2 + [550] * 2 + [720] * 2 + [950] * 3 + [1180] * 2 + [1250, 1300, 1320, 1320])
-    #
-    # # model = np.column_stack([thickness / 1000, vs])  # 甯歌鏍煎紡锛歔鍘氬害(km), Vs(m/s)]
-    # # 鎴栨洿瀹屾暣锛歔鍘氬害(km), Vs, Vp(鍙€?, rho(鍙€?]
-    # base_model = vs/1000
-    # nd = thickness/1000
-    for iround in range(n_round):
-        obs_dict_t= dict([next(reversed(obs_dict.items()))])
-        period_dict_t = dict([next(reversed(period_dict.items()))])
-        # period_dict_t = dict([next(reversed(period_dict.items()))])
-        # print(f"\n[ROUND {iround+1}/{n_round}] scale={scale:.3f}")
+    if not obs_dict or not period_dict:
+        return best
 
-        # === 1. 鍥寸粫褰撳墠 best 鐢熸垚闅忔満妯″瀷 ===
+    scale = init_scale
+    for iround in range(max(1, int(n_round))):
+        if stop_flag is not None and stop_flag():
+            break
+        obs_dict_t = dict([next(reversed(obs_dict.items()))])
+        period_dict_t = dict([next(reversed(period_dict.items()))])
+
         init_models = random_initial_models_monotonic_perturb(
             base_model,
-            low_bound,
-            up_bound,
+            low_arr,
+            up_arr,
             nstart,
             scale,
             rng=rng,
@@ -156,45 +157,31 @@ def invert_surf96_adaptive_mc(
         improved = False
 
         for i, x0 in enumerate(init_models):
-            # print(f"[MC] round {iround} start {i+1}/{nstart}")
-            # try:
-            res = least_squares(
-                misfit_multimode,
-                x0=x0,
-                args=(nd, period_dict_t, obs_dict_t,
-                      callback_plotdata, ti, res_cb),  # 鉂?MC 闃舵涓嶇敾鍥?                    bounds=(low_bound, up_bound),
-                method="dogbox",
-                diff_step=1e-2,
-                ftol=1e-12,
-                xtol=1e-12,
-                gtol=1e-12,
-                max_nfev=1500,
-                verbose=0,
-            )
-
-                # print(f'init model{x0}')
-                # res = minimize(
-                #     scalar_loss,
-                #     x0=x0,
-                #     args=(nd, period_dict, obs_dict),
-                #     method="L-BFGS-B",
-                #     bounds=list(zip(low_bound, up_bound)),
-                #     options={
-                #         "maxiter": 500,
-                #         "ftol": 1e-12,
-                #         "gtol": 1e-8,
-                #         "disp": False,
-                #     },
-                # )
-            # except Exception as e:
-            #     print("[MC] failed:", e)
-            #     continue
+            if stop_flag is not None and stop_flag():
+                break
+            x0 = np.clip(np.asarray(x0, dtype=float), low_arr, up_arr)
+            try:
+                res = least_squares(
+                    misfit_multimode,
+                    x0=x0,
+                    args=(nd, period_dict_t, obs_dict_t,
+                          callback_plotdata, ti, res_cb),
+                    bounds=(low_arr, up_arr),
+                    method="dogbox",
+                    diff_step=1e-2,
+                    ftol=1e-12,
+                    xtol=1e-12,
+                    gtol=1e-12,
+                    max_nfev=1500,
+                    verbose=0,
+                )
+            except Exception as e:
+                print("[MC] failed:", e)
+                continue
 
             loss = 0.5 * np.dot(res.fun, res.fun)
-            # loss = res.fun
-            # print(f"[MC] loss = {loss:.4e}")
 
-            if loss < best["loss"]:
+            if np.isfinite(loss) and loss < best["loss"]:
                 best.update(
                     loss=loss,
                     model=res.x.copy(),
@@ -207,47 +194,43 @@ def invert_surf96_adaptive_mc(
                     f"[BEST] round={iround} loss={loss:.4e}\n"
                     f"model={res.x}"
                 )
-                # === 鍙湪鐪熸鎻愬崌鏃舵洿鏂?UI ===
                 callback_plotdata(res.x, ti)
                 callback_plotdata1(ti)
-            # elif isinstance(res_cb.r, np.ndarray):
-            #     c_1 = obs_dict_t[0]
-            #     means = adaptive_sampling_by_diff(c_1, res_cb.r, len(res.x))
-            #     base_model = base_model * (1 + means)
 
+        if stop_flag is not None and stop_flag():
+            break
 
-        # === 2. 濡傛灉杩欎竴杞病鏈夋敼杩涳紝鎻愬墠缁撴潫 ===
         if not improved:
-            # break
             print("[STEP] no improvement in this round")
-            if len(obs_dict)==1:
+            if len(obs_dict) == 1:
                 break
             base_model_h = base_model.copy()
-            best["loss"] = 1
-            for iround_h in range(n_round):
-                # print(f"\n[ROUND {iround_h+iround + 1}/{n_round+n_round}] scale={scale*0.5:.3f}")
-
-                # === 1. 鍥寸粫褰撳墠 best 鐢熸垚闅忔満妯″瀷 ===
+            best_h_loss = 1.0
+            for iround_h in range(max(1, int(n_round))):
+                if stop_flag is not None and stop_flag():
+                    break
                 init_models = random_initial_models_monotonic_perturb(
                     base_model_h,
-                    low_bound,
-                    up_bound,
+                    low_arr,
+                    up_arr,
                     nstart,
-                    scale*0.5,
+                    scale * 0.5,
                     rng=rng,
                 )
 
                 improved = False
 
                 for i, x0 in enumerate(init_models):
-                    # print(f"[MC] round {iround_h+iround} start {i + 1}/{nstart}")
-
+                    if stop_flag is not None and stop_flag():
+                        break
+                    x0 = np.clip(np.asarray(x0, dtype=float), low_arr, up_arr)
                     try:
                         res = least_squares(
                             misfit_multimode,
                             x0=x0,
                             args=(nd, period_dict, obs_dict,
-                                  callback_plotdata, ti, res_cb),  # 鉂?MC 闃舵涓嶇敾鍥?                            bounds=(low_bound, up_bound),
+                                  callback_plotdata, ti, res_cb),
+                            bounds=(low_arr, up_arr),
                             method="trf",
                             tr_solver='lsmr',
                             diff_step=1e-2,
@@ -257,16 +240,14 @@ def invert_surf96_adaptive_mc(
                             max_nfev=3000,
                             verbose=0,
                         )
-
                     except Exception as e:
                         print("[MC] failed:", e)
                         continue
 
                     loss = 0.5 * np.dot(res.fun, res.fun)
-                    # loss = res.fun
-                    # print(f"[MC] loss = {loss:.4e}")
 
-                    if loss < best["loss"]:
+                    if np.isfinite(loss) and loss < best_h_loss:
+                        best_h_loss = loss
                         best.update(
                             loss=loss,
                             model=res.x.copy(),
@@ -279,8 +260,6 @@ def invert_surf96_adaptive_mc(
                             f"[BEST] round={iround} loss={loss:.4e}\n"
                             f"model={res.x}"
                         )
-
-                        # === 鍙湪鐪熸鎻愬崌鏃舵洿鏂?UI ===
                         callback_plotdata(res.x, ti)
                         callback_plotdata1(ti)
 
@@ -289,18 +268,17 @@ def invert_surf96_adaptive_mc(
                 break
             break
 
-        # === 3. 缂╁皬鎵板姩灏哄害 ===
         scale *= scale_decay
 
-    # Multi-mode only refinement:
-    # keep single-mode path unchanged, and only refine when there are >1 modes.
-    if len(obs_dict) > 1 and best.get("model") is not None:
+    if len(obs_dict) > 1 and best.get("model") is not None and not (stop_flag is not None and stop_flag()):
         mode_keys = sorted(list(obs_dict.keys()))
         base_model_mm = np.asarray(best["model"], dtype=float).copy()
         mm_nstart = max(2, int(nstart // 2))
         mm_scale = max(float(scale) * 0.5, float(init_scale) * 0.25)
 
         for stage_size in range(2, len(mode_keys) + 1):
+            if stop_flag is not None and stop_flag():
+                break
             active_modes = mode_keys[:stage_size]
             obs_stage = {k: obs_dict[k] for k in active_modes}
             period_stage = {k: period_dict[k] for k in active_modes}
@@ -308,20 +286,23 @@ def invert_surf96_adaptive_mc(
 
             init_models = random_initial_models_monotonic_perturb(
                 base_model_mm,
-                low_bound,
-                up_bound,
+                low_arr,
+                up_arr,
                 mm_nstart,
                 mm_scale,
                 rng=rng,
             )
 
             for x0 in init_models:
+                if stop_flag is not None and stop_flag():
+                    break
+                x0 = np.clip(np.asarray(x0, dtype=float), low_arr, up_arr)
                 try:
                     res = least_squares(
                         misfit_multimode,
                         x0=x0,
                         args=(nd, period_stage, obs_stage, callback_plotdata, ti, res_cb),
-                        bounds=(low_bound, up_bound),
+                        bounds=(low_arr, up_arr),
                         method="trf",
                         tr_solver="lsmr",
                         diff_step=1e-2,
@@ -336,7 +317,7 @@ def invert_surf96_adaptive_mc(
                     continue
 
                 loss = 0.5 * np.dot(res.fun, res.fun)
-                if loss < best["loss"]:
+                if np.isfinite(loss) and loss < best["loss"]:
                     best.update(
                         loss=loss,
                         model=res.x.copy(),
@@ -351,7 +332,6 @@ def invert_surf96_adaptive_mc(
                     callback_plotdata(res.x, ti)
                     callback_plotdata1(ti)
 
-            # keep trying next stage even when one stage has no gain
             mm_scale *= 0.85
             if not stage_improved:
                 print(f"[MM REFINE] stage={stage_size} no improvement")
@@ -457,6 +437,7 @@ def invert_surf96_vsandd_mc(
     init_scale=0.3,
     scale_decay=0.8,
     inv_object="vsandd",
+    stop_flag=None,
 ):
     rng = np.random.default_rng()
     res_cb = ResidualCallback()
@@ -464,31 +445,45 @@ def invert_surf96_vsandd_mc(
     vs0 = np.asarray(initial_model, dtype=float).copy()
     d0 = np.asarray(initial_thickness, dtype=float).copy()
     lb_vs = np.asarray(low_bound, dtype=float)
-    ub_vs = np.asarray(up_bound, dtype=float)
+    ub_vs = np.maximum(np.asarray(up_bound, dtype=float), lb_vs + 1e-4)
     if d_low_bound is None:
         d_low_bound = np.maximum(d0 * 0.5, 1e-4)
     if d_up_bound is None:
-        d_up_bound = d0 * 1.8
-    lb_d = np.asarray(d_low_bound, dtype=float)
-    ub_d = np.asarray(d_up_bound, dtype=float)
+        d_up_bound = np.maximum(d0 * 1.8, d_low_bound + 1e-4)
+    lb_d = np.maximum(np.asarray(d_low_bound, dtype=float), 1e-4)
+    ub_d = np.maximum(np.asarray(d_up_bound, dtype=float), lb_d + 1e-4)
 
+    vs0 = np.clip(vs0, lb_vs, ub_vs)
+    d0 = np.clip(d0, lb_d, ub_d)
     x_best = np.concatenate([vs0, d0])
     lb = np.concatenate([lb_vs, lb_d])
     ub = np.concatenate([ub_vs, ub_d])
     n_vs = len(vs0)
+    if not obs_dict or not period_dict:
+        return {
+            "loss": np.inf,
+            "model": vs0.copy(),
+            "thickness": d0.copy(),
+            "res": None,
+            "inv_object": inv_object,
+        }
     best_loss = np.inf
     best_res = None
     cur_scale = float(init_scale)
 
     for _ in range(max(1, int(n_round))):
+        if stop_flag is not None and stop_flag():
+            break
         improved = False
         init_vs_list = random_initial_models_monotonic_perturb(
             x_best[:n_vs], lb_vs, ub_vs, nstart, scale=cur_scale, rng=rng
         )
         for vs_seed in init_vs_list:
+            if stop_flag is not None and stop_flag():
+                break
             d_noise = rng.normal(0.0, max(0.03, cur_scale * 0.2), size=d0.shape)
             d_seed = np.clip(x_best[n_vs:] * (1.0 + d_noise), lb_d, ub_d)
-            x0 = np.concatenate([vs_seed, d_seed])
+            x0 = np.clip(np.concatenate([vs_seed, d_seed]), lb, ub)
             try:
                 res = least_squares(
                     _misfit_multimode_vsandd,
@@ -509,7 +504,7 @@ def invert_surf96_vsandd_mc(
                 continue
 
             loss = 0.5 * np.dot(res.fun, res.fun)
-            if loss < best_loss:
+            if np.isfinite(loss) and loss < best_loss:
                 best_loss = loss
                 best_res = res
                 x_best = np.asarray(res.x, dtype=float).copy()
