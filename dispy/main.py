@@ -6,10 +6,16 @@ import hashlib
 import re
 import matplotlib
 os.environ.setdefault("QT_API", "pyqt5")
-matplotlib.use("Qt5Agg")
-
-import matplotlib
-matplotlib.use("QtAgg")
+if "matplotlib.pyplot" not in sys.modules:
+    _headless = (
+        os.environ.get("QT_QPA_PLATFORM", "").lower() in {"offscreen", "minimal"}
+        or (
+            sys.platform.startswith("linux")
+            and not os.environ.get("DISPLAY")
+            and not os.environ.get("WAYLAND_DISPLAY")
+        )
+    )
+    matplotlib.use("Agg" if _headless else "Qt5Agg")
 
 import numpy as np
 import torch
