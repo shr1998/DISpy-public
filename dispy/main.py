@@ -3863,17 +3863,22 @@ class pick_Window(QMainWindow, pick_w):
         """界面初始化"""
         self.params = dict(params or {})
         step = max(int(self.params.get("step", 1)), 1)
-        try:
-            image_count = int(np.asarray(E_allextent[0]).shape[0])
-        except Exception:
-            image_count = 0
+        self.net = None
+        self.model_path = ""
+        self.E_all = None
+        self.extent = None
+        self.pic_num = 0
+        if E_allextent and len(E_allextent) >= 2:
+            self.E_all = np.asarray(E_allextent[0])
+            self.extent = E_allextent[1]
+        image_count = int(self.E_all.shape[0]) if self.E_all is not None and self.E_all.ndim >= 1 else 0
         self.params.setdefault("range", [0, image_count * step])
         self.callback = callback
         self.disp_all = disp_all
         self.E_allextent = E_allextent
         self.device = "cuda" if torch.cuda.is_available() else 'cpu'
         self.parampath.setPlaceholderText("Select UNet weights (.pth or .pt)...")
-        model_path = str(params.get("picker_model_path", DEFAULT_MODEL_PATH))
+        model_path = str(self.params.get("picker_model_path", DEFAULT_MODEL_PATH))
         if os.path.isfile(model_path):
             self.parampath.setText(model_path)
         old_left = self.dispshow
@@ -3892,69 +3897,80 @@ class pick_Window(QMainWindow, pick_w):
         # 连接信号槽
         self.plotdisp.clicked.connect(self.plot_disp)
         self.pushButton_3.clicked.connect(self.select_file)
-        self.picchose_disp.setPlaceholderText('sta')
+        self.picchose_disp.setPlaceholderText(str(self._source_channel(0)))
         self.last_disp.clicked.connect(self.turn_last_disp)
         self.paramsload.clicked.connect(self.model_load)
         self.next_disp.clicked.connect(self.turn_next_disp)
 
+    def _source_channel(self, index):
+        step = max(int(self.params.get("step", 1)), 1)
+        origin = int(self.params.get("b_ch", 0))
+        try:
+            start_sta = max(0, int(np.ceil(float(self.params.get("range", [0])[0]) / step)))
+        except (TypeError, ValueError, IndexError):
+            start_sta = 0
+        return origin + (start_sta + int(index)) * step
+
     def pick_func(self):
-        self.E_all, self.extent = self.E_allextent
-        self.data_resize()
-        foreground_probabilities = []
-        class_probabilities = []
-        self.net.eval()
+        if getattr(self, "net", None) is None:
+            QMessageBox.warning(self, "Notice", "Load a U-Net model before running PICK.")
+            return
+        if not self.E_allextent or len(self.E_allextent) < 2:
+            QMessageBox.warning(self, "Notice", "No dispersion images are available.")
+            return
+        self.E_all = np.asarray(self.E_allextent[0])
+        self.extent = self.E_allextent[1]
+        if self.E_all.size == 0:
+            QMessageBox.warning(self, "Notice", "No dispersion images are available.")
+            return
+        try:
+            self.data_resize()
+            foreground_probabilities = []
+            class_probabilities = []
+            self.net.eval()
 
-        for image in tqdm.tqdm(self.data_loader):
+            for image in tqdm.tqdm(self.data_loader):
+                image = image.permute(0, 1, 3, 2)
+                image = image.to(self.device)
+                if hasattr(torch.cuda, 'empty_cache'):
+                    torch.cuda.empty_cache()
+                with torch.no_grad():
+                    logits = self.net(image)
+                    probabilities = torch.softmax(logits, dim=1)
+                class_probabilities.append(probabilities[0, 1:].cpu().numpy().transpose(0, 2, 1))
+                foreground = probabilities[:, 1:, :, :].sum(dim=1)
+                foreground_probabilities.append(foreground[0].cpu().numpy().T)
 
-            # print("标签种类：", segment_image.max(), segment_image.min())
-            # print(image.size)
-            # print(segment_image.size)
-            image = image.permute(0, 1, 3, 2)
-            image = image.to(self.device)
-            if hasattr(torch.cuda, 'empty_cache'):
-                torch.cuda.empty_cache()
-            with torch.no_grad():
-                logits = self.net(image)
-                probabilities = torch.softmax(logits, dim=1)
-            class_probabilities.append(probabilities[0, 1:].cpu().numpy().transpose(0, 2, 1))
-            foreground = probabilities[:, 1:, :, :].sum(dim=1)
-            foreground_probabilities.append(foreground[0].cpu().numpy().T)
-        """
-                self.inputtensor[:, np.newaxis, :, :, :]  # 形状 (50, 1, 256, 256, 3)
-                * out_image[:, 1, :, :, np.newaxis]  # 形状 (50, 5, 256, 256, 1)
-        )
-        # sa[sa < 0] = 0
-        # sa[sa > 0] = 1
-        self.sa = torch.sum(sa[:, 1, :, :, :], axis=1).squeeze()
-        self.sa = self.sa.permute(0, 2, 1, 3)
-        """
-        self.pick_class_probabilities = np.asarray(class_probabilities, dtype=np.float32)
-        self.pick_probabilities = np.asarray(foreground_probabilities, dtype=np.float32)
-        self.centerline_curves = []
-        self.centerline_points = []
-        masks = []
-        fmin, fmax, vmin, vmax = np.asarray(self.extent, dtype=float)
-        picker_extent = (vmin, vmax, fmin, fmax)
-        for probability in self.pick_probabilities:
-            picker_curves, mask = extract_dispersion_centerlines(
-                probability,
-                picker_extent,
-                threshold=float(self.params.get("pick_threshold", 0.45)),
-                min_area=int(self.params.get("pick_min_area", 60)),
-                min_width=int(self.params.get("pick_min_width", 16)),
-                max_gap=int(self.params.get("pick_max_gap", 4)),
-                smooth_sigma=float(self.params.get("pick_smooth_sigma", 1.5)),
-                sample_step=int(self.params.get("pick_sample_step", 2)),
-            )
-            curves = [curve[:, [1, 0]] for curve in picker_curves]
-            self.centerline_curves.append(curves)
-            self.centerline_points.append(combine_centerlines(curves))
-            masks.append(mask)
-        self.sa = np.asarray(masks, dtype=np.uint8)
+            self.pick_class_probabilities = np.asarray(class_probabilities, dtype=np.float32)
+            self.pick_probabilities = np.asarray(foreground_probabilities, dtype=np.float32)
+            self.centerline_curves = []
+            self.centerline_points = []
+            masks = []
+            fmin, fmax, vmin, vmax = np.asarray(self.extent, dtype=float)
+            picker_extent = (vmin, vmax, fmin, fmax)
+            for probability in self.pick_probabilities:
+                picker_curves, mask = extract_dispersion_centerlines(
+                    probability,
+                    picker_extent,
+                    threshold=float(self.params.get("pick_threshold", 0.45)),
+                    min_area=int(self.params.get("pick_min_area", 60)),
+                    min_width=int(self.params.get("pick_min_width", 16)),
+                    max_gap=int(self.params.get("pick_max_gap", 4)),
+                    smooth_sigma=float(self.params.get("pick_smooth_sigma", 1.5)),
+                    sample_step=int(self.params.get("pick_sample_step", 2)),
+                )
+                curves = [curve[:, [1, 0]] for curve in picker_curves]
+                self.centerline_curves.append(curves)
+                self.centerline_points.append(combine_centerlines(curves))
+                masks.append(mask)
+            self.sa = np.asarray(masks, dtype=np.uint8)
 
-        self.plot_picked()
-
-        self.callback(self.centerline_points)
+            if not self.picchose_disp.text().strip():
+                self.picchose_disp.setText(str(self._source_channel(0)))
+            self.plot_picked()
+            self.callback(self.centerline_points)
+        except Exception as exc:
+            QMessageBox.warning(self, "Picking error", f"U-Net picking failed: {type(exc).__name__}: {exc}")
 
     def data_resize(self):
         data = self.E_all
@@ -3992,13 +4008,37 @@ class pick_Window(QMainWindow, pick_w):
         self.data_loader = DataLoader(resized_tensor, batch_size=1, shuffle=False)
 
     def model_load(self):
-        self.model_path = self.parampath.text()
-        self.net = UNet(6).to(self.device)
-        state = torch.load(self.model_path, map_location=self.device)
-        if isinstance(state, dict) and "state_dict" in state:
-            state = state["state_dict"]
-        self.net.load_state_dict(state)
-        QMessageBox.information(self, "Notice", "Model loaded successfully.")
+        model_path = str(self.parampath.text()).strip()
+        if not model_path or not os.path.isfile(model_path):
+            QMessageBox.warning(self, "Notice", "Select an existing U-Net weight file (.pth or .pt) first.")
+            return
+        try:
+            net = UNet(6).to(self.device)
+            try:
+                state = torch.load(model_path, map_location=self.device, weights_only=True)
+            except TypeError:
+                state = torch.load(model_path, map_location=self.device)
+            except Exception:
+                state = torch.load(model_path, map_location=self.device, weights_only=False)
+
+            if isinstance(state, torch.nn.Module):
+                state = state.state_dict()
+            elif isinstance(state, dict):
+                for key in ("state_dict", "model_state_dict", "model"):
+                    if key in state:
+                        candidate = state[key]
+                        state = candidate.state_dict() if isinstance(candidate, torch.nn.Module) else candidate
+                        break
+            if isinstance(state, dict) and state and all(str(k).startswith("module.") for k in state):
+                state = {str(k)[len("module."):]: v for k, v in state.items()}
+
+            net.load_state_dict(state)
+            net.eval()
+            self.model_path = model_path
+            self.net = net
+            QMessageBox.information(self, "Notice", "Model loaded successfully.")
+        except Exception as exc:
+            QMessageBox.warning(self, "Model load error", f"Failed to load U-Net model: {type(exc).__name__}: {exc}")
 
     def _setup_async(self):
         """异步渲染配置"""
@@ -4025,14 +4065,19 @@ class pick_Window(QMainWindow, pick_w):
 
     def turn_last_disp(self):
         """上一页按钮"""
+        if self.E_all is None or len(self.E_all) == 0:
+            QMessageBox.warning(self, "Notice", "No dispersion images are available.")
+            return
         if not hasattr(self, 'pic_num'):
             self.pic_num = 0
         self.pic_num = max(0, self.pic_num - 1)  # 最小值为0
-        self.save_snapshot()
         self._trigger_render()
 
     def turn_next_disp(self):
         """下一页按钮"""
+        if self.E_all is None or len(self.E_all) == 0:
+            QMessageBox.warning(self, "Notice", "No dispersion images are available.")
+            return
         if not hasattr(self, 'pic_num'):
             self.pic_num = -1
         max_num = len(self.E_all) - 1
@@ -4041,7 +4086,7 @@ class pick_Window(QMainWindow, pick_w):
 
     def _trigger_render(self):
         """触发渲染流程"""
-        self.picchose_disp.setText(str(self.pic_num * self.params['step']))  # 同步显示框
+        self.picchose_disp.setText(str(self._source_channel(self.pic_num)))  # 同步显示框
         self.plot_disp()  # 调用渲染方法
 
         if hasattr(self, 'sa'):
@@ -4049,28 +4094,50 @@ class pick_Window(QMainWindow, pick_w):
 
     def plot_disp(self):
         """更新后的绘图入口"""
+        if self.E_all is None or len(self.E_all) == 0:
+            QMessageBox.warning(self, "Notice", "No dispersion images are available.")
+            return
         if not self._validate_input():
             return
         self.dispshow.plot(self.E_all, {}, self.pic_num, self.params, self.extent)
 
     def plot_picked(self):
         """更新后的绘图入口"""
+        if self.E_all is None or len(self.E_all) == 0:
+            QMessageBox.warning(self, "Notice", "No dispersion images are available.")
+            return
+        if not hasattr(self, 'centerline_points') or not self.centerline_points:
+            return
         if not self._validate_input():
             return
-        key = str(self.pic_num * int(self.params['step']))
+        if self.pic_num >= len(self.centerline_points):
+            return
+        key = str(self._source_channel(self.pic_num))
         picked = {key: self.centerline_points[self.pic_num]}
         self.dispshow_2.plot(self.E_all, picked, self.pic_num, self.params, self.extent)
 
     def _validate_input(self):
         """输入验证"""
-        if not self.picchose_disp.text().strip():
+        if self.E_all is None or len(self.E_all) == 0:
+            QMessageBox.warning(self, "Notice", "No dispersion images are available.")
+            return False
+        text = self.picchose_disp.text().strip()
+        if not text:
             QMessageBox.warning(self, "Notice", "Enter the channel number to display.")
             return False
         try:
-            self.pic_num = int(int(self.picchose_disp.text()) / int(self.params['step']))
+            channel = int(text)
         except ValueError:
             QMessageBox.critical(self, "Error", "Invalid input format.")
             return False
+        step = max(int(self.params.get("step", 1)), 1)
+        first = self._source_channel(0)
+        index, remainder = divmod(channel - first, step)
+        if remainder or not (0 <= index < len(self.E_all)):
+            last = self._source_channel(len(self.E_all) - 1)
+            QMessageBox.warning(self, "Notice", f"Enter a computed channel: {first} to {last}, step {step}.")
+            return False
+        self.pic_num = index
         return True
 
     def _show_loading(self):
@@ -4941,6 +5008,9 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
     def open_pick_Window(self):
         try:
+            if not self.E_allextent or len(self.E_allextent) < 2:
+                QMessageBox.warning(self, 'Notice', 'Compute or load dispersion images before opening the picker.')
+                return
             pick_params = resolve_dispersion_params(
                 self.params_disp,
                 self.params,
@@ -4958,13 +5028,10 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 if key in self.params and key not in pick_params:
                     pick_params[key] = self.params[key]
             step = max(int(pick_params.get("step", 1)), 1)
+            pick_params["b_ch"] = int((self.params or {}).get("b_ch", 0))
             if "range" not in pick_params:
                 image_count = int(np.asarray(self.E_allextent[0]).shape[0])
-                start_channel = int(self.params.get("b_ch", 0))
-                pick_params["range"] = [
-                    start_channel,
-                    start_channel + image_count * step,
-                ]
+                pick_params["range"] = [0, image_count * step]
             self.pick_window = pick_Window(pick_params, self.disp_temp_all, self.E_allextent,
                                            self.receive_data)  # 创建新窗口实例
             self.pick_window.show()  # 显示新窗口

@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 import h5py
+import torch
 import yaml
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -14,7 +15,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QApplication
 
-from dispy.main import DEFAULT_CONFIG_PATH, MainWindow, RawNCFPlotWidget, inv_Window, run_cc, run_disp
+from dispy.main import DEFAULT_CONFIG_PATH, MainWindow, RawNCFPlotWidget, inv_Window, pick_Window, run_cc, run_disp
+from dispy.unet import UNet
 from dispy.utillis_new_gpu import cut_cal_data
 
 
@@ -205,6 +207,56 @@ class GuiInputTests(unittest.TestCase):
             with patch("dispy.utillis_new_gpu.get_memory", return_value=512):
                 with self.assertRaisesRegex(ValueError, r"02\.h5:.*disagrees"):
                     cut_cal_data(config, Mock(), Mock(), Mock(), Mock(), Mock(), lambda: True)
+
+    def test_pick_window_model_load_handles_missing_invalid_and_valid_weights(self):
+        params = {"b_ch": 620, "step": 10, "range": [0, 10]}
+        e_all = (np.ones((1, 10, 10), dtype=np.float32), [2.0, 40.0, 150.0, 800.0])
+        window = pick_Window(params, {}, e_all, lambda *_: None)
+        self.addCleanup(window.close)
+
+        with patch("dispy.main.QMessageBox.warning") as warning, \
+                patch("dispy.main.QMessageBox.information") as info:
+            window.parampath.setText("")
+            window.model_load()
+            window.parampath.setText(str(Path(tempfile.gettempdir()) / "nonexistent_dispy_unet.pth"))
+            window.model_load()
+            self.assertEqual(warning.call_count, 2)
+            self.assertIsNone(window.net)
+
+            with tempfile.TemporaryDirectory() as directory:
+                corrupt_path = Path(directory) / "corrupt.pth"
+                corrupt_path.write_text("not a valid checkpoint", encoding="utf-8")
+                window.parampath.setText(str(corrupt_path))
+                window.model_load()
+                self.assertEqual(warning.call_count, 3)
+                self.assertIsNone(window.net)
+
+                valid_path = Path(directory) / "valid.pth"
+                wrapped = {"state_dict": {f"module.{k}": v for k, v in UNet(6).state_dict().items()}}
+                torch.save(wrapped, valid_path)
+                window.parampath.setText(str(valid_path))
+                window.model_load()
+                self.assertIsNotNone(window.net)
+                info.assert_called_once()
+
+    def test_pick_window_guards_pick_before_load_and_absolute_channels(self):
+        params = {"b_ch": 620, "step": 10, "range": [0, 10]}
+        e_all = (np.ones((1, 10, 10), dtype=np.float32), [2.0, 40.0, 150.0, 800.0])
+        window = pick_Window(params, {}, e_all, lambda *_: None)
+        self.addCleanup(window.close)
+
+        with patch("dispy.main.QMessageBox.warning") as warning:
+            window.pick_func()
+            warning.assert_called_once()
+
+            window.picchose_disp.setText("999")
+            window.plot_disp()
+            self.assertEqual(warning.call_count, 2)
+
+            window.picchose_disp.setText("620")
+            window.plot_disp()
+            self.assertEqual(warning.call_count, 2)
+            self.assertEqual(window.pic_num, 0)
 
 
 if __name__ == "__main__":
