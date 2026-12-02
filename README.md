@@ -102,24 +102,23 @@ docker build --build-arg BASE_IMAGE=nvidia/cuda:12.4.1-runtime-ubuntu22.04 -t di
 - **Linux x64** (native Conda or Docker via `Dockerfile`): Full CLI workflows, unit tests, CUDA 12.x GPU workflows (`>=525.60` driver), and headless (`QT_QPA_PLATFORM=offscreen`) or X11 GUI execution.
 - **CPU-Only Mode**: When no NVIDIA GPU, CUDA driver, or CuPy installation is available, DISpy automatically falls back to NumPy and PyTorch-CPU across the entire workflow—including HDF5/TDMS/SAC data loading, ambient-noise cross-correlation (`dispy/utillis_new_gpu.py`), dispersion imaging (Phase-Shift, F-J, MFJ, and $f\text{-}k$ in `dispy/disp_cal.py`), manual and U-Net dispersion picking, and 1D/2D inversion (`dispy/ls_inv.py` and `dispy/SDI.py`).
 
-### 3. Load a YAML file and process data
+### 3. Run the paper's Hefei example
 
-Copy [`example.yaml`](example.yaml) and set the HDF5 path, file duration,
-raw and working sample rates, channel spacing, and channel range for your
-data. Relative HDF5 input paths are resolved from the YAML file's directory.
+Download [`DISpy_DAS_20220325_0000_0015.h5`](https://data.mendeley.com/public-files/datasets/6stx9wytt9/files/4a3e1d91-4ffc-4262-bf8e-7273b735eb5a/file_downloaded)
+from Mendeley Data v1 and put it in `data/` at the repository root.
+The root [`example.yaml`](example.yaml) is ready to use without editing.
 
-1. Click **Browse** to select the YAML, then **Paraload** to apply it.
-2. Click **Run CC** to calculate cross-correlation, or **cc_load** to open existing results.
-3. In the dispersion panel, click **Para load**, then **Run DISP**.
-4. Pick the dispersion curve, run inversion, and save the results. Manual
-   picking needs no model weights; [automatic picking](#automatic-picking)
-   requires a compatible U-Net checkpoint.
+1. Launch `main.py` from the repository root. Select `example.yaml` with
+   **Browse** if it is not already selected, and click **Paraload**.
+2. Click **Run CC**. To view the resulting gather, enter channel `620` and click **Plot**.
+3. In the dispersion panel, click **Para load**, select **Phaseshift**, and
+   click **Run DISP**.
 
-See the [parameter-file guide](docs/setup/windows-gpu-py310.md#run-from-a-parameter-file)
-for input details. To try DISpy with public data, follow the
-[15-minute Hefei reproduction](docs/setup/windows-gpu-py310.md#reproduce-with-public-hefei-data).
-You only need one HDF5 file to produce a new NCF and phase-shift image,
-without U-Net weights.
+This example produces one 240 m gather and its phase-shift dispersion
+image using the paper's processing parameters. It uses the public
+15-minute record, not the full-day data set. For command-line verification
+and expected outputs, see the [Hefei reproduction guide](docs/setup/windows-gpu-py310.md#reproduce-with-public-hefei-data).
+For other recordings, follow the [parameter-file guide](docs/setup/windows-gpu-py310.md#run-from-a-parameter-file).
 
 ## Features
 

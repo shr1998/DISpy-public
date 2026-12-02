@@ -138,6 +138,9 @@ compatibility or install the driver, Toolkit, data, or model weights.
 
 ## Run from a parameter file
 
+For the paper's Hefei example, follow [Reproduce with public Hefei data](#reproduce-with-public-hefei-data)
+without editing the YAML. For another recording:
+
 1. Copy [`example.yaml`](../../example.yaml) and set `cc.data_path` to your
    HDF5 file or data directory. For a directory of files, set
    `cc.files_jug: mul` and `cc.shape` to the filename pattern. Use forward
@@ -204,7 +207,13 @@ from [Mendeley Data v1](https://data.mendeley.com/datasets/6stx9wytt9/1)
 and place it in `data/` at the repository root. Only this file (84 MB) is
 needed; do not download the full day for this check.
 
-From the repository root, run:
+**GUI:** Launch `main.py` from the repository root, load the root
+[`example.yaml`](../../example.yaml), and click **Paraload** and **Run CC**.
+Enter `620` and click **Plot** to see the CCF gather. Click **Para load**
+in the dispersion panel, select **Phaseshift**, and click **Run DISP**.
+No YAML edits are needed when the file is in the expected location.
+
+**Command line:** From the repository root, run:
 
 ```powershell
 .\.venv\Scripts\python.exe tools/manual_tests/run_hefei_public_15min.py
@@ -217,10 +226,14 @@ Python executable for that environment instead.
 The script verifies the published SHA-256, dimensions and acquisition
 metadata. It processes the entire 00:00-00:15 UTC record on 25 March
 2022 at its deposited rate of 100 Hz, without decimating it again.
-The [example configuration](../../configs/manual/hefei_public_15min.yaml)
-uses 30 non-overlapping 30 s windows and one 240 m subarray starting at
-channel 620. The public file contains 401 channels; this check uses just
-the channels needed for that subarray.
+Both routes use `example.yaml`: 2 m channel spacing, 30 non-overlapping
+30 s windows, 2-40 Hz processing, running absolute-mean spectral
+normalization (RMA), and phase-weighted stacking. The example uses one
+240 m subarray (channels 620-740) with the paper's configured 20 m source
+step. Phase-shift imaging uses positive lags up to 15 s, 2-40 Hz, and
+nominal phase velocities of 150-800 m/s in 5 m/s increments. The original
+waveforms were sampled at 200 Hz; the published HDF5 already uses the
+100 Hz processing rate.
 
 The default output directory, `output/hefei-public-15min/`, contains:
 
