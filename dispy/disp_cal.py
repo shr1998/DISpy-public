@@ -381,6 +381,13 @@ def cal(params, cc_t, callback_func, callback_plotdata, callback_str1, use_gpu=N
     callback_plotdata([np.array(E_all), extent])
 
 
+def _normalize_traces(gather):
+    """Normalize each trace in a gather by its peak absolute amplitude."""
+    arr = np.asarray(gather, dtype=np.float64)
+    scale = np.max(np.abs(arr), axis=-1, keepdims=True)
+    return np.divide(arr, scale, out=np.zeros_like(arr), where=scale > np.finfo(float).eps)
+
+
 def _select_dispersion_branch(source, center, side_samples, part):
     """Extract causal, noncausal, or symmetric NCF lag gather."""
     normalized = str(part or 'causal').strip().lower()
@@ -400,7 +407,7 @@ def _select_dispersion_branch(source, center, side_samples, part):
     return np.ascontiguousarray(branch, dtype=np.float64)
 
 
-def _dispersion_input(params, cc_t):
+def _dispersion_input(params, cc_t, *, two_sided_both=False):
     """Prepare source gathers and axes shared by the F-J implementations."""
     cc = _ensure_cc_cube(cc_t)
     if cc.shape[1] < 3:
@@ -420,18 +427,35 @@ def _dispersion_input(params, cc_t):
         start, end = 0, cc.shape[0]
 
     part = params.get('Part', 'causal')
-    gathers = [
-        _select_dispersion_branch(cc[source_index, 1:, :], center, side_samples, part)
-        for source_index in range(start, end)
-    ]
+    normalized_part = str(part or 'causal').strip().lower()
+    if two_sided_both and normalized_part in ('both', 'symmetric'):
+        gathers = [
+            np.ascontiguousarray(
+                np.fft.ifftshift(
+                    _normalize_traces(cc[source_index, 1:, center - side_samples:center + side_samples]),
+                    axes=-1,
+                ),
+                dtype=np.float64,
+            )
+            for source_index in range(start, end)
+        ]
+        n_fft_samples = 2 * side_samples
+    else:
+        gathers = [
+            _normalize_traces(
+                _select_dispersion_branch(cc[source_index, 1:, :], center, side_samples, part)
+            )
+            for source_index in range(start, end)
+        ]
+        n_fft_samples = side_samples
 
-    frequencies_all = np.fft.rfftfreq(side_samples, dt)
+    frequencies_all = np.fft.rfftfreq(n_fft_samples, dt)
     use_frequency = (frequencies_all >= fmin) & (frequencies_all <= fmax)
     frequencies = frequencies_all[use_frequency]
     if frequencies.size == 0:
         raise ValueError(
             f"No FFT bins for disp.fmin={fmin:g} Hz and disp.fmax={fmax:g} Hz "
-            f"(frequency spacing {1 / (dt * side_samples):g} Hz). "
+            f"(frequency spacing {1 / (dt * n_fft_samples):g} Hz). "
             "Widen the frequency band or increase disp.time_range within the available lag."
         )
 
@@ -456,6 +480,18 @@ def _frequency_spectra(gathers, use_frequency):
 def _normalize_frequency_columns(image):
     scale = np.max(np.abs(image), axis=0, keepdims=True)
     return np.divide(image, scale, out=np.zeros_like(image), where=scale > 0)
+
+
+def _minmax_frequency_columns(image):
+    col_min = np.min(image, axis=0, keepdims=True)
+    col_max = np.max(image, axis=0, keepdims=True)
+    rng = col_max - col_min
+    return np.divide(
+        image - col_min,
+        rng,
+        out=np.zeros_like(image),
+        where=rng > np.finfo(float).eps,
+    )
 
 
 def MFJ_cal(params, cc_t, callback_func, callback_plotdata, callback_str1):
@@ -488,9 +524,9 @@ def MFJ_cal(params, cc_t, callback_func, callback_plotdata, callback_str1):
 
 
 def cc_fj(params, cc_t, callback_func, callback_plotdata, callback_str1):
-    """Frequency-Bessel (F-J) transform implemented with SciPy."""
+    """Frequency-Bessel (F-J) transform retaining signed Bessel oscillations."""
     (gathers, use_frequency, frequencies, velocities, offsets,
-     progress_start) = _dispersion_input(params, cc_t)
+     progress_start) = _dispersion_input(params, cc_t, two_sided_both=True)
     spectra = _frequency_spectra(gathers, use_frequency)
     radial_weights = offsets * np.gradient(offsets)
     result = np.empty((len(gathers), velocities.size, frequencies.size), dtype=np.float64)
@@ -500,11 +536,9 @@ def cc_fj(params, cc_t, callback_func, callback_plotdata, callback_str1):
         argument = (2.0 * np.pi * frequency * offsets[None, :] /
                     velocities[:, None])
         kernel = j0(argument) * radial_weights
-        values = np.einsum(
+        result[:, :, frequency_index] = np.einsum(
             'vr,sr->sv', kernel, np.real(spectra[:, :, frequency_index]), optimize=True
         )
-        values[values < 0] = 0
-        result[:, :, frequency_index] = values
         callback_func(progress_start + int(
             (frequency_index + 1) * len(gathers) / frequencies.size
         ))
@@ -517,7 +551,7 @@ def cc_fj(params, cc_t, callback_func, callback_plotdata, callback_str1):
 
 
 def cal_fk(params, ccdata_t, callback_func, callback_plotdata, callback_str1):
-    """Frequency-wavenumber (f-k) to frequency-velocity dispersion transform."""
+    """Frequency-wavenumber (f-k) to frequency-velocity dispersion via unwhitened 2D rfft2."""
     callback_str1("Starting FK->FV calculation...")
     cc_cube = _ensure_cc_cube(ccdata_t)
     dt, len_t, side_samples = _lag_window(params, cc_cube.shape[-1])
@@ -539,25 +573,45 @@ def cal_fk(params, ccdata_t, callback_func, callback_plotdata, callback_str1):
     if dr <= 0:
         raise ValueError(f"disp.dr={dr:g} m must be positive.")
 
+    n_fft_samples = 2 * side_samples
     df_raw = params.get('df')
-    df = float(df_raw) if df_raw not in (None, '') and float(df_raw) > 0 else 1.0 / (side_samples * dt)
+    df = float(df_raw) if df_raw not in (None, '') and float(df_raw) > 0 else 1.0 / (n_fft_samples * dt)
     freqs_target = np.arange(fmin, fmax + 0.5 * df, df, dtype=np.float64)
     vels_target = np.arange(vmin, vmax + 0.5 * dv, dv, dtype=np.float64)
     if freqs_target.size == 0 or vels_target.size == 0 or np.any(vels_target <= 0):
         raise ValueError("Target frequency and velocity ranges must be non-empty and positive.")
 
-    part = params.get('Part', 'causal')
+    part = str(params.get('Part', 'causal') or 'causal').strip().lower()
+    if part not in ('causal', 'noncausal', 'acausal', 'both', 'symmetric'):
+        raise ValueError(
+            f"Unsupported dispersion 'Part'={params.get('Part')!r}; expected 'causal', 'noncausal', or 'both'."
+        )
+
     trace_start = 1 if cc_cube.shape[1] > 1 else 0
     n_traces = cc_cube.shape[1] - trace_start
-    nfft_x = max(512, 1 << (4 * n_traces - 1).bit_length())
-    k_full = fftfreq(nfft_x, d=dr)
-    # Outgoing causal waves u(x, t) = f(t - x/c) map to negative k_x = -f/c under fft(rfft(u)).
-    neg_idx = np.where(k_full <= 0)[0]
-    order = np.argsort(-k_full[neg_idx])
-    k_pos = -k_full[neg_idx[order]]
+    if n_traces < 2:
+        raise ValueError("CCF data must contain at least 2 receiver traces for f-k transform.")
+
+    freqs_rfft = rfftfreq(n_fft_samples, d=dt)
+    k_full = fftfreq(n_traces, d=dr)
+    # In rfft2, outgoing causal waves u(x, t) = f(t - x/c) lie at k_x = -f/c <= 0,
+    # while incoming noncausal waves u(x, t) = f(t + x/c) lie at k_x = +f/c >= 0.
+    neg_raw = np.where(k_full <= 0)[0]
+    neg_order = neg_raw[np.argsort(-k_full[neg_raw])]
+    k_neg = -k_full[neg_order]
+
+    pos_raw = np.where(k_full >= 0)[0]
+    pos_order = pos_raw[np.argsort(k_full[pos_raw])]
+    k_pos = k_full[pos_order]
 
     FF, VV = np.meshgrid(freqs_target, vels_target)
     query_points = np.stack([FF / VV, FF], axis=-1)
+
+    def _interp_branch(k_axis, k_indices, fk_full):
+        interp = RegularGridInterpolator(
+            (k_axis, freqs_rfft), fk_full[k_indices, :], bounds_error=False, fill_value=0.0
+        )
+        return interp(query_points)
 
     fv_all = []
     for i in range(end_sta - start_sta):
@@ -565,21 +619,22 @@ def cal_fk(params, ccdata_t, callback_func, callback_plotdata, callback_str1):
         callback_str1('Calculating disp')
         callback_func(source_index)
 
-        branch = _select_dispersion_branch(
-            cc_cube[source_index, trace_start:, :], len_t, side_samples, part
+        seis_two_sided = _normalize_traces(
+            cc_cube[source_index, trace_start:, len_t - side_samples:len_t + side_samples]
         )
-        freqs_rfft = rfftfreq(branch.shape[-1], d=dt)
-        ft = np.fft.rfft(branch, axis=-1)
-        amp = np.abs(ft)
-        ft_norm = np.divide(ft, amp, out=np.zeros_like(ft), where=amp > np.finfo(float).eps)
-        fk_2d = np.abs(np.fft.fft(ft_norm, n=nfft_x, axis=0))
-        fk_half = fk_2d[neg_idx[order], :]
+        fk_full = np.abs(np.fft.rfft2(seis_two_sided))
 
-        interp = RegularGridInterpolator(
-            (k_pos, freqs_rfft), fk_half, bounds_error=False, fill_value=0.0
-        )
-        fv_spectrum = _normalize_frequency_columns(interp(query_points))
-        fv_all.append(fv_spectrum)
+        if part == 'causal':
+            fv_spectrum = _interp_branch(k_neg, neg_order, fk_full)
+        elif part in ('noncausal', 'acausal'):
+            fv_spectrum = _interp_branch(k_pos, pos_order, fk_full)
+        else:
+            fv_spectrum = 0.5 * (
+                _interp_branch(k_neg, neg_order, fk_full)
+                + _interp_branch(k_pos, pos_order, fk_full)
+            )
+
+        fv_all.append(_minmax_frequency_columns(fv_spectrum))
 
     extent = [float(freqs_target[0]), float(freqs_target[-1]), vmin, vmax]
     result = np.array(fv_all)
