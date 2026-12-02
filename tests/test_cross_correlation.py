@@ -26,3 +26,16 @@ class CorrelationBackendTests(unittest.TestCase):
     def test_migrate_legacy_channel_bounds(self):
         old = dict(b_ch=0, e_ch=122, channel_origin=620, read_channel_range=[220, 342])
         self.assertEqual(migrate_cc_channel_params(old), dict(b_ch=620, e_ch=742))
+
+    def test_rma_whitening_replicates_passband_edges_without_zero_padding_boost(self):
+        nfft = 3000
+        params = dict(delta=0.01, freqmin=2.0, freqmax=40.0, freq_norm='rma', smooth_N=10)
+        freq = np.fft.fftfreq(nfft, d=params['delta'])[:nfft // 2]
+        selected = np.flatnonzero((freq >= params['freqmin']) & (freq <= params['freqmax']))
+        left, right = int(selected[0]), int(selected[-1])
+
+        spectra = np.ones((1, 1, nfft), dtype=np.complex128)
+        whitened = cc._whiten_spectra_numpy(spectra.copy(), params)
+        # Edge bins must not be inflated (~2x) relative to interior bins.
+        np.testing.assert_allclose(np.abs(whitened[0, 0, left:right]),
+                                   np.abs(whitened[0, 0, left + 20]), rtol=1e-12)

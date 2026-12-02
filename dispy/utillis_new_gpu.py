@@ -40,7 +40,7 @@ try:
     from pyproj import Transformer
 except ImportError:
     Transformer = None
-from scipy import signal
+from scipy import ndimage, signal
 from scipy.fftpack import next_fast_len
 import glob
 import obspy
@@ -1259,13 +1259,20 @@ def _whiten_spectra_numpy(spectra, params):
     if params['freq_norm'] == 'phase_only':
         spectra[..., left:right] = np.exp(1j * np.angle(spectra[..., left:right]))
     else:
-        width = max(1, 2 * int(params['smooth_N']) + 1)
-        kernel_shape = (1,) * (spectra.ndim - 1) + (width,)
-        smooth = signal.convolve(
-            np.abs(spectra[..., left:right]),
-            np.ones(kernel_shape) / width,
-            mode='same',
-        )
+        smooth_n = int(params['smooth_N'])
+        band = np.abs(spectra[..., left:right])
+        if smooth_n > 0 and band.shape[-1] > 0:
+            pad_n = min(smooth_n, band.shape[-1])
+            padded = np.concatenate(
+                (band[..., :pad_n], band, band[..., -pad_n:]), axis=-1
+            )
+            kernel = np.ones(2 * smooth_n, dtype=np.float64) / (2 * smooth_n + 1)
+            smooth = ndimage.convolve1d(
+                padded, kernel, axis=-1, mode='constant', cval=0.0
+            )[..., pad_n:-pad_n]
+            smooth = np.where(smooth == 0, 1.0, smooth)
+        else:
+            smooth = band
         spectra[..., left:right] /= np.maximum(smooth, np.finfo(float).eps)
 
     if high > right:

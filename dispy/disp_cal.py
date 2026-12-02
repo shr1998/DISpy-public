@@ -318,8 +318,8 @@ def cal(params, cc_t, callback_func, callback_plotdata, callback_str1, use_gpu=N
             # phase-shift stack.  Using traces 1..c_range and retaining their
             # raw amplitudes noticeably smears the dispersion ridges.
             seisdata_full[i_sta, :] = cc_t[source_index, i_sta, :]
-            trace_max = np.max(seisdata_full[i_sta])
-            if abs(trace_max) > np.finfo(float).eps:
+            trace_max = np.max(np.abs(seisdata_full[i_sta]))
+            if trace_max > np.finfo(float).eps:
                 seisdata_full[i_sta] /= trace_max
         # # seisdata_full[i_sta, int(time_len * sampling) - 4:int(time_len * sampling) + 4] = 0
         #     if len(params['cutpoint']) > 1:
@@ -328,8 +328,6 @@ def cal(params, cc_t, callback_func, callback_plotdata, callback_str1, use_gpu=N
         #         seisdata_full[i_sta,
         #         :max(int((len_t + (params['cutpoint'][0][i_sta]) / dt)), 0)] = 0
         seisdata_full_t = seisdata_full[:, len_t - side_samples:len_t + side_samples]
-        center = side_samples
-        seisdata_full_t[:, max(0, center - 15):center + 15] = 0
             # causal
         part = str(params.get('Part', 'causal')).strip().lower()
         t_split = side_samples
