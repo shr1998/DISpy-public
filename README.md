@@ -9,7 +9,14 @@ Reference data: [Mendeley Data](https://doi.org/10.17632/6stx9wytt9.1).
 ### 1. Prepare the system
 
 The tested profile requires **Windows x64, 64-bit CPython 3.10, a compatible
-NVIDIA GPU and driver, and CUDA Toolkit 12.8**. Check your GPU against the
+NVIDIA GPU and driver, and CUDA Toolkit 12.8**. For a standalone Python
+installation, choose the
+[64-bit Windows build of Python 3.10](https://www.python.org/downloads/release/python-31011/).
+Open a new PowerShell window and confirm that `py -3.10 --version` reports
+`Python 3.10.x`. If you use Conda for Python, follow the
+[Conda Python setup steps](docs/setup/windows-gpu-py310.md#prepare-python-310).
+
+Check your GPU against the
 [compatibility guide](docs/setup/windows-gpu-py310.md#check-gpu-and-cuda-compatibility)
 and follow the [Toolkit setup steps](docs/setup/windows-gpu-py310.md#install-cuda-toolkit-128)
 if it is not installed. The installer does not install the driver or Toolkit.
@@ -35,10 +42,17 @@ git clone --branch srl-reproducibility https://github.com/shr1998/DISpy-public.g
 cd DISpy-public
 ```
 
-In PowerShell, from the folder containing `main.py`, run:
+In PowerShell, from the folder containing `main.py`, run the installer if
+`py -3.10 --version` succeeded:
 
 ```powershell
 .\setup-windows.ps1
+```
+
+To use a specific 64-bit Python 3.10 interpreter, pass its full path instead:
+
+```powershell
+.\setup-windows.ps1 -Python 'C:\Path\To\Python310\python.exe'
 ```
 
 The script creates `.venv`, installs the Python dependencies, and runs
@@ -48,6 +62,9 @@ the script prints `Setup passed`, launch the app:
 ```powershell
 .\.venv\Scripts\python.exe main.py
 ```
+
+In PyCharm, select the new project's `.venv\Scripts\python.exe` as the
+project interpreter, then run the root `main.py`.
 
 See the [Windows installation guide](docs/setup/windows-gpu-py310.md) for
 manual installation and troubleshooting.
