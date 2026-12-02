@@ -74,13 +74,20 @@ class grad_cal():
         self.init_model = None
         self.device = device
 
-        self.t_list = 1/numpy2tensor(target[1].squeeze())
-        self.c_list = numpy2tensor(target[0].squeeze())/1000
+        f_arr = np.asarray(target[1], dtype=float).reshape(-1)
+        c_arr = np.asarray(target[0], dtype=float).reshape(-1)
+        valid = np.isfinite(f_arr) & np.isfinite(c_arr) & (f_arr > 1.0e-4) & (c_arr > 1.0)
+        if not np.any(valid):
+            raise ValueError("Target dispersion curve has no finite positive (c, f) samples.")
+        f_arr = np.maximum(f_arr[valid], 1.0e-6)
+        c_arr = c_arr[valid]
+        self.t_list = 1.0 / numpy2tensor(f_arr)
+        self.c_list = numpy2tensor(c_arr) / 1000.0
 
-        self.lr = inv_para.lr
-        self.es = inv_para.es
-        self.vsrange = inv_para.vsrange
-        self.initial_method = inv_para.inittal_method
+        self.lr = float(getattr(inv_para, "lr", 0.14))
+        self.es = float(getattr(inv_para, "es", 1e-8))
+        self.vsrange = list(getattr(inv_para, "vsrange", [0.9, 1.2]))
+        self.initial_method = str(getattr(inv_para, "inittal_method", "Brocher"))
 
         self.inv_para = inv_para
         self.target = target
@@ -416,7 +423,15 @@ class grad_cal():
         plt.show()
 
 
-def _grad_cal_inv_pro_stable(self, layer_definitions, callback_plotdata, callback_plotdata1, callback_plotdata2, task_id):
+def _grad_cal_inv_pro_stable(
+    self,
+    layer_definitions,
+    callback_plotdata,
+    callback_plotdata1,
+    callback_plotdata2,
+    task_id,
+    stop_check=None,
+):
     self.task_id = task_id
 
     models = monte_carlo_sampling(
@@ -483,6 +498,8 @@ def _grad_cal_inv_pro_stable(self, layer_definitions, callback_plotdata, callbac
     )
 
     for index in range(iter_max):
+        if stop_check is not None and stop_check():
+            break
         optim.zero_grad(set_to_none=True)
         data_loss, _ = model(c_list, t_list)
         robust_data_loss = torch.log1p(8.0 * torch.clamp(data_loss, min=0.0))

@@ -1,4 +1,5 @@
 import os.path
+import time
 import warnings
 import sys
 import traceback
@@ -44,7 +45,7 @@ from PyQt5.QtGui import QPixmap, QColor, QPainter
 from PyQt5.QtWidgets import QApplication, QMainWindow, QTableWidgetItem, QFileDialog, QMessageBox, QGraphicsScene, \
     QWidget, QVBoxLayout, QLabel, \
     QSizePolicy, QPushButton, QTextEdit, QHBoxLayout, QComboBox, QCheckBox, QHeaderView, QDoubleSpinBox
-from PyQt5.QtCore import Qt, QThread, pyqtSignal, QTimer, QObject, QRunnable, QThreadPool
+from PyQt5.QtCore import Qt, QThread, pyqtSignal, QTimer, QObject, QRunnable, QThreadPool, QSize
 import io
 from . import disp_cal
 from torch.utils.data import DataLoader
@@ -278,6 +279,7 @@ INV_PARAM_KEY_ORDER = [
     "optimizer",
     "es",
     "step_size",
+    "mc_rounds",
     "gamma",
     "iter_max",
     "inv_object",
@@ -302,6 +304,44 @@ INV_PARAM_KEY_ORDER = [
     "step",
     "ML",
 ]
+
+
+def _ensure_default_inv_params(params_like):
+    """Append missing inversion defaults while preserving existing caller key order."""
+    params = dict(params_like or {})
+    defaults = {
+        "lr": 0.14,
+        "optimizer": "Adam",
+        "es": 1e-8,
+        "step_size": 10,
+        "mc_rounds": 4,
+        "gamma": 0.82,
+        "iter_max": 100,
+        "max_mode": 3,
+        "vsrange": [0.9, 1.2],
+        "inittal_method": "Brocher",
+        "init_model_depth": 60.0,
+        "model_num": 100,
+        "retry_bad_channel": True,
+        "retry_nstart_factor": 1.8,
+        "retry_vsrange_expand": 0.18,
+        "retry_thickness_expand": 0.12,
+        "disp_resample_mode": "logf",
+        "disp_resample_points": 32,
+        "inv_profile_smooth": 1,
+        "ls": True,
+        "device": "cuda",
+        "fmin": 0.5,
+        "fmax": 40.0,
+        "vmin": 100.0,
+        "vmax": 1000.0,
+        "step": 1,
+    }
+    for key, value in defaults.items():
+        if key not in params or params[key] is None:
+            params[key] = list(value) if isinstance(value, list) else value
+    params["inv_object"] = _resolve_inv_object(params, default="vs")
+    return params
 
 
 def _prune_inv_params(params_like):
@@ -384,13 +424,18 @@ def _should_invert_thickness(params_like):
 
 
 def get_free_gpu_memory():
-    """获取当前 GPU 的剩余显存"""
+    """Return free GPU memory in MB without blocking the Qt GUI thread."""
     if torch.cuda.is_available():
-        torch.cuda.synchronize()
-        allocated = torch.cuda.memory_allocated() / (1024 ** 2)  # 已分配的显存（MB）
-        total = torch.cuda.get_device_properties(0).total_memory / (1024 ** 2)  # 总显存（MB）
-        free = total - allocated  # 剩余显存（MB）
-        return free
+        try:
+            free_bytes, _total_bytes = torch.cuda.mem_get_info()
+            return free_bytes / (1024 ** 2)
+        except Exception:
+            try:
+                allocated = torch.cuda.memory_allocated() / (1024 ** 2)
+                total = torch.cuda.get_device_properties(0).total_memory / (1024 ** 2)
+                return max(0.0, total - allocated)
+            except Exception:
+                return 0
     return 0
 
 
@@ -455,18 +500,81 @@ def custom_median_filter(input_matrix, kernel):
     return output
 
 
-class InteractiveprocessPlot(QWidget):
+class ResponsiveFigureCanvas(FigureCanvasQTAgg):
+    """FigureCanvasQTAgg with shrink-friendly size hints so Qt layouts resize freely."""
+
+    def __init__(self, figure):
+        super().__init__(figure)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.setMinimumSize(0, 0)
+
+    def sizeHint(self):
+        return QSize(320, 240)
+
+    def minimumSizeHint(self):
+        return QSize(120, 90)
+
+
+class _ResponsivePlotMixin:
+    """Mixin enabling smooth Qt window resizing and debounced Matplotlib layout reflow."""
+
+    def _init_responsive_canvas(self, figsize=(4.0, 3.0), with_toolbar=False):
+        self.figure = Figure(figsize=figsize)
+        self.canvas = ResponsiveFigureCanvas(self.figure)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.setMinimumSize(0, 0)
+        self._resize_timer = QTimer(self)
+        self._resize_timer.setSingleShot(True)
+        self._resize_timer.setInterval(40)
+        self._resize_timer.timeout.connect(self._reflow_canvas_layout)
+        if with_toolbar:
+            self.toolbar = NavigationToolbar2QT(self.canvas, self)
+            self._configure_responsive_toolbar(self.toolbar)
+
+    @staticmethod
+    def _configure_responsive_toolbar(toolbar):
+        if toolbar is None:
+            return
+        toolbar.setMinimumWidth(0)
+        toolbar.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        toolbar.setIconSize(QSize(18, 18))
+
+    def _reflow_canvas_layout(self):
+        canvas = getattr(self, "canvas", None)
+        figure = getattr(self, "figure", None)
+        if canvas is None or figure is None or not figure.axes:
+            return
+        if canvas.width() < 80 or canvas.height() < 60:
+            return
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                figure.tight_layout(pad=0.6)
+        except Exception:
+            pass
+        try:
+            canvas.draw_idle()
+        except Exception:
+            pass
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        timer = getattr(self, "_resize_timer", None)
+        if timer is not None:
+            timer.start()
+
+
+class InteractiveprocessPlot(_ResponsivePlotMixin, QWidget):
     callback = pyqtSignal(np.ndarray)
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.figure = Figure(figsize=(7, 5))
-        self.canvas = FigureCanvasQTAgg(self.figure)
-        # self.toolbar = NavigationToolbar2QT(self.canvas, self)
+        self._init_responsive_canvas(figsize=(4.5, 3.2), with_toolbar=False)
         self.disp_temp = []
         layout = QVBoxLayout()
-        layout.addWidget(self.canvas)
-        # layout.addWidget(self.toolbar)
+        layout.setContentsMargins(2, 2, 2, 2)
+        layout.setSpacing(2)
+        layout.addWidget(self.canvas, 1)
         self.setLayout(layout)
 
         # # 添加到工具栏右侧
@@ -579,18 +687,17 @@ class InteractiveprocessPlot(QWidget):
         self.canvas.draw()
 
 
-class InteractiveModelPlot(QWidget):
+class InteractiveModelPlot(_ResponsivePlotMixin, QWidget):
     callback = pyqtSignal(np.ndarray)
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.figure = Figure(figsize=(3, 5))
-        self.canvas = FigureCanvasQTAgg(self.figure)
-        # self.toolbar = NavigationToolbar2QT(self.canvas, self)
+        self._init_responsive_canvas(figsize=(3.0, 3.6), with_toolbar=False)
         self.disp_temp = []
         layout = QVBoxLayout()
-        layout.addWidget(self.canvas)
-        # layout.addWidget(self.toolbar)
+        layout.setContentsMargins(2, 2, 2, 2)
+        layout.setSpacing(2)
+        layout.addWidget(self.canvas, 1)
         self.setLayout(layout)
 
         # # 添加到工具栏右侧
@@ -620,22 +727,22 @@ class InteractiveModelPlot(QWidget):
         self.canvas.draw()
 
 
-class InteractiveFreePlot(QWidget):
+class InteractiveFreePlot(_ResponsivePlotMixin, QWidget):
     callback = pyqtSignal(np.ndarray)
     callback_cut = pyqtSignal(np.ndarray)
     callback_cut_processed = pyqtSignal(np.ndarray)
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.figure = Figure(figsize=(4.38, 3.99))
-        self.canvas = FigureCanvasQTAgg(self.figure)
-        self.toolbar = NavigationToolbar2QT(self.canvas, self)
+        self._init_responsive_canvas(figsize=(4.2, 3.2), with_toolbar=True)
         self.disp_temp = []
         self.scatter = None
         self.cut_scatter = None
         self._beamforming_cache = None
         self.P_base = None
         layout = QVBoxLayout()
+        layout.setContentsMargins(2, 2, 2, 2)
+        layout.setSpacing(2)
         mode_bar = QHBoxLayout()
         mode_bar.setContentsMargins(0, 0, 0, 0)
         mode_bar.addWidget(QLabel("View"))
@@ -646,7 +753,7 @@ class InteractiveFreePlot(QWidget):
         mode_bar.addWidget(self.analysis_combo)
         mode_bar.addStretch(1)
         layout.addLayout(mode_bar)
-        layout.addWidget(self.canvas)
+        layout.addWidget(self.canvas, 1)
         layout.addWidget(self.toolbar)
         self.setLayout(layout)
         # 创建可切换的按钮（代替复选框）
@@ -1571,9 +1678,12 @@ class InteractiveFreePlot(QWidget):
         if len(self.current_scatter_data) > 0:
             self.scatter = ax.scatter(self.current_scatter_data[:, 0],
                                       self.current_scatter_data[:, 1],
-                                      s=10,
+                                      s=20,
                                       c='white',
-                                      picker=5)
+                                      edgecolors='black',
+                                      linewidths=0.6,
+                                      picker=5,
+                                      zorder=5)
         else:
             self.scatter = None
 
@@ -1591,18 +1701,18 @@ class InteractiveFreePlot(QWidget):
         self.canvas.draw_idle()
 
 
-class invprofileWidget(QWidget):
+class invprofileWidget(_ResponsivePlotMixin, QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.scatter = None
         self.count = True
-        self.figure = Figure(figsize=(20, 5))
-        self.canvas = FigureCanvasQTAgg(self.figure)
-        self.toolbar = NavigationToolbar2QT(self.canvas, self)
+        self._init_responsive_canvas(figsize=(6.0, 2.8), with_toolbar=True)
         # 设置布局
         layout = QVBoxLayout()
-        layout.addWidget(self.canvas)
+        layout.setContentsMargins(2, 2, 2, 2)
+        layout.setSpacing(2)
+        layout.addWidget(self.canvas, 1)
         self.setLayout(layout)
 
 
@@ -1664,16 +1774,14 @@ class invprofileWidget(QWidget):
         self.canvas.draw()
 
 
-class RawNCFPlotWidget(QWidget):
+class RawNCFPlotWidget(_ResponsivePlotMixin, QWidget):
     callback = pyqtSignal(np.ndarray)
     callback1 = pyqtSignal(np.ndarray)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.scatter = None
-        self.figure = Figure(figsize=(4.79, 7.92))
-        self.canvas = FigureCanvasQTAgg(self.figure)
-        self.toolbar = NavigationToolbar2QT(self.canvas, self)
+        self._init_responsive_canvas(figsize=(4.2, 5.2), with_toolbar=True)
         self.reset_btn = QPushButton("line")
         self.reset_btn.setCheckable(True)  # 使按钮可切换
         self.reset_btn.setChecked(True)  # 默认启用
@@ -1689,10 +1797,12 @@ class RawNCFPlotWidget(QWidget):
         # 设置布局
 
         layout = QVBoxLayout()
+        layout.setContentsMargins(2, 2, 2, 2)
+        layout.setSpacing(2)
         layout.addWidget(self.toolbar)
         display_controls = QHBoxLayout()
         layout.addLayout(display_controls)
-        layout.addWidget(self.canvas)
+        layout.addWidget(self.canvas, 1)
         self.setLayout(layout)
         # 创建可切换的按钮（代替复选框）
         self.toggle_interaction_btn = QPushButton("CUT")
@@ -2039,18 +2149,18 @@ class RawNCFPlotWidget(QWidget):
         self.canvas.draw()
 
 
-class InteractiveDispPlot(QWidget):
+class InteractiveDispPlot(_ResponsivePlotMixin, QWidget):
     callback = pyqtSignal(np.ndarray)
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, show_pick_controls=True):
         super().__init__(parent)
-        self.figure = Figure(figsize=(4.38, 3.99))
-        self.canvas = FigureCanvasQTAgg(self.figure)
-        self.toolbar = NavigationToolbar2QT(self.canvas, self)
+        self._init_responsive_canvas(figsize=(4.2, 3.6), with_toolbar=True)
         self.disp_temp = []
         layout = QVBoxLayout()
+        layout.setContentsMargins(2, 2, 2, 2)
+        layout.setSpacing(2)
         layout.addWidget(self.toolbar)
-        layout.addWidget(self.canvas)
+        layout.addWidget(self.canvas, 1)
         self.setLayout(layout)
         # 创建可切换的按钮（代替复选框）
         self.toggle_interaction_btn = QPushButton("PICK")
@@ -2066,10 +2176,11 @@ class InteractiveDispPlot(QWidget):
         self._update_button_style(self.toggle_interaction_btn.isChecked())
         self._update_cut_button_style(self.cut_toggle_btn.isChecked())
 
-        # 添加到工具栏右侧
-        self.toolbar.addSeparator()
-        self.toolbar.addWidget(self.toggle_interaction_btn)
-        self.toolbar.addWidget(self.cut_toggle_btn)
+        # 添加到工具栏右侧并保存 QAction 句柄以便真正隐藏
+        self._toolbar_sep_action = self.toolbar.addSeparator()
+        self._pick_btn_action = self.toolbar.addWidget(self.toggle_interaction_btn)
+        self._cut_btn_action = self.toolbar.addWidget(self.cut_toggle_btn)
+        self.set_pick_controls_visible(show_pick_controls)
         # 存储当前显示的散点数据
         self.current_scatter_data = None
         self.current_pic_num = None
@@ -2080,6 +2191,21 @@ class InteractiveDispPlot(QWidget):
         # 连接鼠标事件
         self.canvas.mpl_connect('button_press_event', self.on_click)
         self.canvas.mpl_connect('motion_notify_event', self.on_motion)
+
+    def set_pick_controls_visible(self, visible):
+        """Show or hide toolbar PICK/CUT actions cleanly inside QToolBar."""
+        show = bool(visible)
+        for action in (
+            getattr(self, "_toolbar_sep_action", None),
+            getattr(self, "_pick_btn_action", None),
+            getattr(self, "_cut_btn_action", None),
+        ):
+            if action is not None:
+                action.setVisible(show)
+        self.toggle_interaction_btn.setVisible(show)
+        self.cut_toggle_btn.setVisible(show)
+        if not show:
+            self.toggle_interaction_btn.setChecked(False)
 
     def _update_button_style(self, checked):
         """根据按钮状态更新样式（亮/暗）"""
@@ -2151,9 +2277,35 @@ class InteractiveDispPlot(QWidget):
     def use_cut_enabled(self):
         return bool(self.cut_toggle_btn.isChecked())
 
-    def plot(self, E_all, disp_temp_all, pic_num, params, extent):
-        # try:
+    def _resolve_scatter_data(self, disp_temp_all, pic_num, step, start_sta, channel):
+        if not isinstance(disp_temp_all, dict) or not disp_temp_all:
+            return None
+        candidate_keys = (
+            str(channel),
+            str(pic_num * step),
+            str((pic_num + start_sta) * step),
+            channel,
+            pic_num * step,
+        )
+        for key in candidate_keys:
+            if key in disp_temp_all:
+                return disp_temp_all[key]
+        return None
+
+    def plot(self, E_all, disp_temp_all, pic_num, params, extent, curves=None, title_suffix="Disp"):
         """更新绘图内容"""
+        previous_extent = getattr(self, "current_extent", None)
+        preserve_view = False
+        if previous_extent is not None:
+            try:
+                preserve_view = np.allclose(
+                    np.asarray(previous_extent, dtype=float),
+                    np.asarray(extent, dtype=float),
+                    rtol=0.0,
+                    atol=1e-9,
+                )
+            except (TypeError, ValueError):
+                preserve_view = False
         self.current_E_all = E_all
         self.current_pic_num = pic_num
         self.current_params = params
@@ -2173,41 +2325,121 @@ class InteractiveDispPlot(QWidget):
                             origin='lower',
                             cmap='jet')
 
-        # 绘制散点（直接使用参数disp_temp_all）
-        self.scatter = None
-        step = int(params.get('step', 1))
-        try:
-            key = str(pic_num * step)
-            scatter_data = disp_temp_all[key]
-            # scatter_data = np.zeros((E_all.shape[-1], 2))
-            # max_temp = np.argmax(E_all[pic_num], axis=0)
-            # scatter_data[:, 0] = np.linspace(0.1, 5, len(max_temp))
-            # scatter_data[:, 1] = max_temp*900/E_all.shape[1]+100
-            self.callback.emit(scatter_data)
-            self.current_scatter_data = scatter_data.copy()
-            self.scatter = ax.scatter(scatter_data[:, 0],
-                                      scatter_data[:, 1],
-                                      s=10,
-                                      c='white',
-                                      picker=5)
-        except KeyError:
-            self.current_scatter_data = np.empty((0, 2))
-
-        # # 恢复之前的视图范围
-        if prev_xlim and prev_ylim:
-            ax.set_xlim(prev_xlim)
-            ax.set_ylim(prev_ylim)
+        step = max(int(params.get('step', 1)), 1)
         station_range = params.get('range', (0, len(E_all) * step))
         try:
             start_sta = max(0, int(np.ceil(float(station_range[0]) / step)))
         except (TypeError, ValueError, IndexError):
             start_sta = 0
-        ax.set_xlabel('Frequency[Hz]', fontsize=12)
-        ax.set_ylabel('Phase Vel.[m/s]', fontsize=12)
         channel = int(params.get('b_ch', 0)) + (pic_num + start_sta) * step
-        ax.set_title(f'Channel {channel} Disp')
 
-        self.figure.tight_layout()
+        # 绘制散点（兼容相对键与绝对通道键）
+        self.scatter = None
+        raw_scatter = self._resolve_scatter_data(disp_temp_all, pic_num, step, start_sta, channel)
+        if raw_scatter is not None:
+            scatter_arr = np.asarray(raw_scatter, dtype=float)
+            if scatter_arr.ndim == 2 and scatter_arr.shape[1] >= 2 and scatter_arr.shape[0] > 0:
+                valid_mask = np.isfinite(scatter_arr[:, 0]) & np.isfinite(scatter_arr[:, 1])
+                scatter_arr = scatter_arr[valid_mask, :2]
+            else:
+                scatter_arr = np.empty((0, 2), dtype=float)
+            self.callback.emit(scatter_arr)
+            self.current_scatter_data = scatter_arr.copy()
+            if len(scatter_arr) > 0:
+                self.scatter = ax.scatter(
+                    scatter_arr[:, 0],
+                    scatter_arr[:, 1],
+                    s=20,
+                    c='white',
+                    edgecolors='black',
+                    linewidths=0.6,
+                    picker=5,
+                    zorder=5,
+                )
+        else:
+            self.current_scatter_data = np.empty((0, 2), dtype=float)
+
+        # 若提供模态曲线，则叠加彩色曲线与图例以便清晰区分各阶模态
+        n_picked_pts = len(self.current_scatter_data)
+        if curves is not None:
+            valid_curves = [
+                np.asarray(c, dtype=float)
+                for c in curves
+                if np.asarray(c).ndim == 2 and np.asarray(c).shape[1] >= 2 and len(c) > 0
+            ]
+            if valid_curves:
+                display_styles = [
+                    ("Fundamental", "#00e676"),
+                    ("Mode 1", "#ffeb3b"),
+                    ("Mode 2", "#ff4081"),
+                    ("Mode 3", "#00e5ff"),
+                    ("Mode 4", "#ff9100"),
+                ]
+                curve_order = order_centerlines_by_min_frequency(valid_curves)
+                handles = []
+                for rank, curve_idx in enumerate(curve_order):
+                    label, color = (
+                        display_styles[rank]
+                        if rank < len(display_styles)
+                        else (f"Mode {rank}", "#ffffff")
+                    )
+                    c_arr = valid_curves[curve_idx]
+                    line, = ax.plot(
+                        c_arr[:, 0],
+                        c_arr[:, 1],
+                        color=color,
+                        linewidth=2.0,
+                        zorder=4,
+                        label=label,
+                    )
+                    handles.append(line)
+                if handles:
+                    ax.legend(handles=handles, loc="best", fontsize=8, framealpha=0.75)
+                if self.scatter is None:
+                    combined_pts = np.vstack(valid_curves)[:, :2]
+                    n_picked_pts = len(combined_pts)
+                    self.current_scatter_data = combined_pts.copy()
+                    self.scatter = ax.scatter(
+                        combined_pts[:, 0],
+                        combined_pts[:, 1],
+                        s=20,
+                        c='white',
+                        edgecolors='black',
+                        linewidths=0.6,
+                        picker=5,
+                        zorder=5,
+                    )
+            elif n_picked_pts == 0:
+                ax.text(
+                    0.5,
+                    0.5,
+                    "No dispersion points detected",
+                    transform=ax.transAxes,
+                    ha="center",
+                    va="center",
+                    color="white",
+                    fontsize=10,
+                    bbox=dict(boxstyle="round,pad=0.3", facecolor="black", alpha=0.55),
+                    zorder=6,
+                )
+
+        # 恢复之前的视图范围
+        if preserve_view and prev_xlim and prev_ylim:
+            ax.set_xlim(prev_xlim)
+            ax.set_ylim(prev_ylim)
+        else:
+            ax.set_xlim(float(extent[0]), float(extent[1]))
+            ax.set_ylim(float(extent[2]), float(extent[3]))
+        ax.set_xlabel('Frequency[Hz]', fontsize=11)
+        ax.set_ylabel('Phase Vel.[m/s]', fontsize=11)
+        if curves is not None:
+            ax.set_title(f'Channel {channel} {title_suffix} ({n_picked_pts} pts)')
+        else:
+            ax.set_title(f'Channel {channel} {title_suffix}')
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            self.figure.tight_layout(pad=0.6)
         self.canvas.draw()
 
     # except KeyError as e:
@@ -2306,9 +2538,12 @@ class InteractiveDispPlot(QWidget):
         if len(self.current_scatter_data) > 0:
             self.scatter = ax.scatter(self.current_scatter_data[:, 0],
                                       self.current_scatter_data[:, 1],
-                                      s=10,
+                                      s=20,
                                       c='white',
-                                      picker=5)
+                                      edgecolors='black',
+                                      linewidths=0.6,
+                                      picker=5,
+                                      zorder=5)
         else:
             self.scatter = None
 
@@ -2325,11 +2560,10 @@ class inv_Window(QMainWindow, inv_w):
         self.d = None
         self.res = None
         self.count = 0
+        self.completed_tasks = 0
         self.thickness_all = {}
         self.layer_defs_dirty = False
-        self.params = para
-        if isinstance(self.params, dict):
-            self.params["inv_object"] = _resolve_inv_object(self.params, default="vs")
+        self.params = _ensure_default_inv_params(para)
         self._setup_async()
         # self.data1 = {}
         # self.data2 = np.zeros((len(disp_data), len(layer_definitions)))
@@ -2339,7 +2573,10 @@ class inv_Window(QMainWindow, inv_w):
         self.active_threads = []
         self.running_task_ids = set()
         self.task_invert_thickness = {}
+        self.task_id = 0
         self.setupUi(self)
+        self.setMinimumSize(780, 560)
+        self.resize(1100, 760)
         # self.setStyleSheet("""
         #      QMainWindow {
         #          background-image: url(":/jpeg/微信图片_20250307171720.png");
@@ -2354,13 +2591,19 @@ class inv_Window(QMainWindow, inv_w):
         self.pro_plot.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.inv_plot = invprofileWidget()
         self.verticalLayout_4.insertWidget(3, self.inv_plot)
-        self.verticalLayout_4.setStretch(0, 1)
-        self.verticalLayout_4.setStretch(1, 3)
-        self.verticalLayout_4.setStretch(2, 1)
+        self.verticalLayout_2.setStretch(0, 0)
+        self.verticalLayout_2.setStretch(1, 1)
+        self.verticalLayout_3.setStretch(0, 0)
+        self.verticalLayout_3.setStretch(1, 1)
+        self.verticalLayout_4.setStretch(0, 0)
+        self.verticalLayout_4.setStretch(1, 4)
+        self.verticalLayout_4.setStretch(2, 0)
         self.verticalLayout_4.setStretch(3, 3)
         self.horizontalLayout_6.setStretch(0, 2)
         self.horizontalLayout_6.setStretch(1, 5)
         self.inv_plot.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        if hasattr(self.inv_plot, "toolbar") and self.inv_plot.toolbar is not None:
+            self.inv_plot.toolbar.setMinimumWidth(0)
         self.horizontalLayout_5.insertWidget(1, self.inv_plot.toolbar)
         # self.inv_plot.callback.connect(self.disp_update)
         self.disp_temp_all = dict(disp_data or {})
@@ -2373,6 +2616,7 @@ class inv_Window(QMainWindow, inv_w):
         init_model_depth = self._get_init_model_depth()
         self._last_init_model_depth = init_model_depth
         self.models = make_models(new_dict, init_model_depth)
+        self._model_keys = list(self.models.keys())
         if self.models:
             layer_defs = convert_model_to_layer_definitions(self.models[next(iter(self.models))])
         else:
@@ -2391,12 +2635,8 @@ class inv_Window(QMainWindow, inv_w):
         self.reinvert_btn.setFont(self.runinv.font())
         self.reinvert_btn.clicked.connect(self.reinvert_selected_task)
         self.horizontalLayout.addWidget(self.reinvert_btn)
-        # self.disp_scene = QGraphicsScene()
-        # self.dispshow.setScene(self.disp_scene)
-        # self.disp_scene2 = QGraphicsScene()
-        # self.disp_scene3 = QGraphicsScene()
         if self.disp_temp_all:
-            self.picchose_disp.setText('1')
+            self.picchose_disp.setText('0')
         else:
             self.picchose_disp.clear()
             self.picchose_disp.setPlaceholderText("No picked dispersion data")
@@ -2407,21 +2647,24 @@ class inv_Window(QMainWindow, inv_w):
         self.picchose_disp.editingFinished.connect(self.plot_disp_t)
         self.picchose_disp.returnPressed.connect(self.plot_disp_t)
         self._last_manual_disp_selection = None
-        self.pic_num = int(self.picchose_disp.text()) if self.picchose_disp.text() else 0
+        self.pic_num = 0
+        self.dispbar.setRange(0, max(len(self.disp_temp_all), 1))
+        self.dispbar.setValue(0)
         self.res_all = np.zeros((len(self.disp_temp_all), len(self.layer_definitions)))
         self.process_plot_cache = {}
-        # self.dispshow_2.setScene(self.disp_scene2)
-        # self.dispshow_3.setScene(self.disp_scene3)
         self.plotp.clicked.connect(self.create_plot_canvas)
-        # 填充数据
+        # 填充初始模型与参数表格
         self.populate_table()
+        self.para_load()
         self.loadp.clicked.connect(self.load_res)
         self.savep.clicked.connect(self.save_res)
-        # 绑定单元格修改事件
-        # self.paramshow_2.cellChanged.connect(self.on_cell_changed_model)
         self.paramshow_2.cellChanged.connect(self.on_paramshow_2_cell_changed)
-        self.t_list = 1 / np.linspace(para['fmin'], para['fmax'], 100)
-        self.c_list = np.linspace(para['vmin'], para['vmax'], 100)
+        fmin_val = max(float(self.params.get('fmin', 0.5)), 1e-4)
+        fmax_val = max(float(self.params.get('fmax', 40.0)), fmin_val + 0.1)
+        vmin_val = float(self.params.get('vmin', 100.0))
+        vmax_val = max(float(self.params.get('vmax', 1000.0)), vmin_val + 10.0)
+        self.t_list = 1 / np.linspace(fmin_val, fmax_val, 100)
+        self.c_list = np.linspace(vmin_val, vmax_val, 100)
         self.pushButton.clicked.connect(self.add_row)
         self.removel.clicked.connect(self.remove_row)
         if not self.disp_temp_all:
@@ -2795,8 +3038,13 @@ class inv_Window(QMainWindow, inv_w):
             QMessageBox.warning(self, "Error", "No parameters have been loaded.")
             return
 
-        original_params = self.params
-        updated_params = {}
+        if self.paramshow.rowCount() == 0:
+            self.params = _ensure_default_inv_params(self.params)
+            self.setWindowTitle(self._build_inv_window_title())
+            return
+
+        original_params = dict(self.params)
+        updated_params = dict(original_params)
 
         for row in range(self.paramshow.rowCount()):
             key_item = self.paramshow.item(row, 0)
@@ -2817,7 +3065,7 @@ class inv_Window(QMainWindow, inv_w):
 
             updated_params[key] = updated_value
 
-        updated_params["inv_object"] = _resolve_inv_object(updated_params, default="vs")
+        updated_params = _ensure_default_inv_params(updated_params)
         self.params = updated_params
         self.setWindowTitle(self._build_inv_window_title())
 
@@ -2929,8 +3177,14 @@ class inv_Window(QMainWindow, inv_w):
                 return existing_layer_defs
 
         model_keys = getattr(self, "_model_keys", list(self.models.keys()))
+        if not model_keys:
+            return self._clone_layer_definitions(self.layer_definitions)
         task_id = max(0, min(int(task_id), len(model_keys) - 1))
         return convert_model_to_layer_definitions(self.models[model_keys[task_id]])
+
+    def on_task_error(self, task_id, message):
+        channel_label = self.channel_name[task_id] if 0 <= int(task_id) < len(self.channel_name) else task_id
+        self.show_ccmessage(f"Task {task_id} (channel {channel_label}) error: {message}")
 
     def _start_inversion_task(self, task_id, prefer_existing_result=False, manual=False):
         task_id = int(task_id)
@@ -2944,8 +3198,9 @@ class inv_Window(QMainWindow, inv_w):
             self.show_ccmessage(f"Task {task_id} / Channel {channel_label} is running")
             return False
 
+        self.params = _ensure_default_inv_params(self.params)
         target = self._extract_target_for_task(task_id)
-        self.dispbar.setMaximum(len(self.disp_temp_all) - 1)
+        self.dispbar.setMaximum(max(len(self.disp_temp_all), 1))
         self.count = 0
         inv_para = dict_to_namespace(self.params)
         task_invert_thickness = _should_invert_thickness(inv_para)
@@ -2965,9 +3220,10 @@ class inv_Window(QMainWindow, inv_w):
             lambda data, task_id=task_id: self.plot_res(data, task_id)
         )
         thread.progress_data1.connect(
-            lambda task_id=task_id: self.plot_disp_pro(task_id, target)
+            lambda task_id=task_id, tgt=target: self.plot_disp_pro(task_id, tgt)
         )
         thread.progress_text.connect(self.show_ccmessage)
+        thread.error_signal.connect(self.on_task_error)
         thread.finished_signal.connect(
             lambda task_id=task_id: self.on_task_finished(task_id)
         )
@@ -2975,7 +3231,6 @@ class inv_Window(QMainWindow, inv_w):
 
         self.active_threads.append(thread)
         self.running_task_ids.add(task_id)
-        self.update_inv_progress(task_id)
 
         channel_label = self.channel_name[task_id] if task_id < len(self.channel_name) else task_id
         if manual:
@@ -2984,18 +3239,33 @@ class inv_Window(QMainWindow, inv_w):
         return True
 
     def check_and_start_tasks(self):
-        """ 检查是否达到最大任务 ID"""
-        if self.task_id >= self.max_task_id:
-            print("Reached max task ID, stopping new tasks.")
-            self.timer.stop()  # 停止定时器
-            return
-        # 检查显存是否足够
-        free_memory = get_free_gpu_memory()
-        if free_memory > self.memory_per_thread and len(self.active_threads) < self.max_threads:
-            self.start_new_task()
-
-        # 清理已完成的任务
+        """Check capacity and schedule pending inversion tasks safely on CPU or GPU."""
         self.clean_finished_tasks()
+        if self.task_id >= self.max_task_id:
+            if not self.active_threads:
+                print("All inversion tasks completed.")
+                if hasattr(self, "timer") and self.timer.isActive():
+                    self.timer.stop()
+                self.dispbar.setValue(self.dispbar.maximum())
+                self.show_ccmessage(f"Inversion completed ({self.max_task_id} subarrays).")
+            return
+
+        if len(self.active_threads) >= self.max_threads:
+            return
+
+        is_ls = bool(self.params.get("ls", True))
+        req_dev = str(self.params.get("device", "cuda")).strip().lower()
+        need_gpu_mem_check = (not is_ls) and (req_dev != "cpu") and torch.cuda.is_available()
+        if need_gpu_mem_check:
+            free_memory = get_free_gpu_memory()
+            min_vram_mb = float(self.params.get("min_vram_mb", 512.0))
+            if free_memory < min_vram_mb:
+                self.show_ccmessage(
+                    f"Waiting for GPU VRAM ({free_memory:.0f} MB free < {min_vram_mb:.0f} MB required)..."
+                )
+                return
+
+        self.start_new_task()
 
     def clean_finished_tasks(self):
         """ 清理已完成的任务"""
@@ -3015,29 +3285,28 @@ class inv_Window(QMainWindow, inv_w):
                 "Load or pick dispersion curves before starting inversion.",
             )
             return
+        self.params = _ensure_default_inv_params(self.params)
         self._refresh_inversion_models()
-        self.max_threads = 8  # 鏈€澶у悓鏃惰繍琛岀殑绾跨▼鏁?
-        self.memory_per_thread = 5000  # 姣忎釜绾跨▼鍗犵敤鐨勬樉瀛橈紙MB锛?
-        self.max_task_id = len(self.disp_temp_all)
         self.clean_finished_tasks()
-        self.task_id = 0  # 浠诲姟 ID
         if hasattr(self, "timer") and self.timer.isActive():
             self.timer.stop()
+
+        n_tasks = len(self.disp_temp_all)
+        is_ls = bool(self.params.get("ls", True))
+        if is_ls:
+            _warmup_surf96_safe()
+
+        self.completed_tasks = 0
+        self.dispbar.setRange(0, max(n_tasks, 1))
+        self.dispbar.setValue(0)
+        self.max_threads = 1
+        self.memory_per_thread = 512
+        self.max_task_id = n_tasks
+        self.task_id = 0
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.check_and_start_tasks)
-        self.timer.start(3000)  # 姣?3 绉掓鏌ヤ竴娆?
-        return
-        self._refresh_inversion_models()
-        self.max_threads = 8  # 最大同时运行的线程数
-        self.memory_per_thread = 5000  # 每个线程占用的显存（MB）
-        self.max_task_id = len(self.disp_temp_all)
-        self.active_threads = []
-        self.task_id = 0  # 任务 ID
-        if hasattr(self, "timer") and self.timer.isActive():
-            self.timer.stop()
-        self.timer = QTimer(self)
-        self.timer.timeout.connect(self.check_and_start_tasks)
-        self.timer.start(3000)  # 每 3 秒检查一次
+        self.timer.start(400)
+        self.check_and_start_tasks()
 
     def reinvert_selected_task(self):
         if not self.disp_temp_all:
@@ -3047,10 +3316,13 @@ class inv_Window(QMainWindow, inv_w):
                 "Load or pick dispersion curves before starting inversion.",
             )
             return
+        self.params = _ensure_default_inv_params(self.params)
         self._refresh_inversion_models()
         task_id = self._resolve_task_id_from_text(show_error=True)
         if task_id is None:
             return
+        if bool(self.params.get("ls", True)):
+            _warmup_surf96_safe()
         self.pic_num = int(task_id)
         self.picchose_disp.setText(str(self.pic_num))
         self._start_inversion_task(task_id, prefer_existing_result=True, manual=True)
@@ -3063,53 +3335,6 @@ class inv_Window(QMainWindow, inv_w):
         if not started:
             print(f"Skipped task {current_task_id}")
         return
-        self.dispbar.setMaximum(len(self.disp_temp_all) - 1)
-        disp_temp = np.array(list(self.disp_temp_all.values())[current_task_id])
-        # self.disp_temp = np.sum(self.disp_temp, axis=-1)
-        items = list(self.disp_temp_all.keys())
-        self.channel_name = items
-        if is_all_integers_np(np.array(disp_temp)):
-            target = np.argwhere(disp_temp > 0)
-            target = np.hsplit(np.array(target), 2)
-            target[0] = target[0] * (self.params['vmax'] - self.params['vmin']) / 256 + self.params['vmin']
-            target[1] = target[1] * (self.params['fmax'] - self.params['fmin']) / 256 + self.params['fmin']
-        else:
-            target = np.where(disp_temp > 0, disp_temp, 0).T.copy()
-            target = np.flip(target).copy()
-        # tat_t = np.linspace(target[0].min(), target[0].max(), 100)
-        # func = interp1d(target[0], target[1], kind='linear')
-        # tat_t1 = func(tat_t)
-        # target = np.vstack((tat_t, tat_t1))
-        self.count = 0
-        inv_para = dict_to_namespace(self.params)
-        # layer_defs = convert_model_to_layer_definitions(
-        #     self.models[str(int(self.params['step'] * current_task_id + int(next(iter(self.models)))))])
-        if self.layer_defs_dirty:
-            layer_defs = self._clone_layer_definitions(self.layer_definitions)
-        else:
-            KEYS = list(self.models.keys())
-            layer_defs = convert_model_to_layer_definitions(self.models[KEYS[current_task_id]])
-        thread = run_inv(current_task_id, inv_para, target, layer_defs)
-        thread.progress_data2.connect(
-            lambda data, task_id=current_task_id: self.get_d(data, task_id)
-        )
-        thread.progress_data.connect(
-            lambda data, task_id=current_task_id: self.plot_res(data, task_id)
-        )
-        thread.progress_data1.connect(
-            lambda task_id=current_task_id: self.plot_disp_pro(task_id, target)
-        )
-        thread.progress_text.connect(self.show_ccmessage)
-        thread.finished_signal.connect(
-            lambda task_id=current_task_id: self.on_task_finished(task_id)
-        )
-        thread.start()
-
-        # 记录活动线程
-        self.active_threads.append(thread)
-        self.update_inv_progress(current_task_id)
-        self.task_id += 1
-        print(f"Started task {current_task_id}")
 
     def get_d(self, data, task_id=None):
         allow_thickness = _should_invert_thickness(self.params)
@@ -3141,7 +3366,11 @@ class inv_Window(QMainWindow, inv_w):
         print(f"Task {task_id} finished")
         self.running_task_ids.discard(int(task_id))
         self.task_invert_thickness.pop(int(task_id), None)
+        self.completed_tasks = min(int(getattr(self, "completed_tasks", 0)) + 1, self.dispbar.maximum())
+        self.update_inv_progress(self.completed_tasks)
         self.clean_finished_tasks()
+        if hasattr(self, "timer") and self.timer.isActive():
+            self.check_and_start_tasks()
 
     def _setup_async(self):
         """配置异步渲染：设置线程池并连接信号"""
@@ -3194,28 +3423,55 @@ class inv_Window(QMainWindow, inv_w):
 
     def plot_disp_pro(self, task_id, target):
         """回调函数：接收外部传入的数据，并在满足条件时触发渲染"""
-        if not self._validate_input():
-            return
-        if task_id == self.pic_num:
+        resolved_task_id = self._resolve_task_id_from_text(show_error=False)
+        if resolved_task_id is not None:
+            self.pic_num = int(resolved_task_id)
+        elif not hasattr(self, "pic_num"):
+            self.pic_num = 0
+        if int(task_id) == int(self.pic_num):
             self.plot_loc = target
-            # self.generate_and_display_single_image()
-            # if hasattr(self, 'data2'):
-            #     self.generate_and_display_single_image_1()
-
-            if self.count % 2 == 0:
-                self._trigger_render()
+            now = time.perf_counter()
+            last_ts = float(getattr(self, "_last_render_ts", 0.0))
+            if (now - last_ts) >= 0.4 or not getattr(self, "running_task_ids", None):
+                self._last_render_ts = now
+                try:
+                    self._trigger_render()
+                except Exception as exc:
+                    print(f"Plot update error: {exc}")
             self.count += 1
 
     def generate_and_display_single_image_1(self):
         """# 创建 Matplotlib 图像"""
-        # self.disp_scene2.clear()
-        d_list = [float(layer['d'][0]) for layer in self.layer_definitions]
+        if not hasattr(self, "data2") or self.data2 is None:
+            return
+        d_src = self.thickness_all.get(int(self.pic_num))
+        if d_src is not None and len(d_src) == len(self.data2):
+            d_list = [float(v) for v in d_src]
+        else:
+            d_list = [float(layer['d'][0]) for layer in self.layer_definitions]
+            if len(d_list) != len(self.data2) and self.d is not None and len(self.d) == len(self.data2):
+                d_list = [float(v) for v in self.d]
         x_loc = np.cumsum(d_list)
-        self.model_plot.plot(x_loc, self.data2, self.channel_name[self.pic_num])
+        channel_label = self.channel_name[self.pic_num] if 0 <= int(self.pic_num) < len(self.channel_name) else self.pic_num
+        self.model_plot.plot(x_loc, self.data2, channel_label)
 
     def generate_and_display_single_image(self):
         """ 创建 Matplotlib 图像"""
-        if not self.params['ls']:
+        if not hasattr(self, "data2") or self.data2 is None or not hasattr(self, "plot_loc"):
+            return
+        params = _ensure_default_inv_params(self.params)
+        channel_val = self.channel_name[self.pic_num] if 0 <= int(self.pic_num) < len(self.channel_name) else self.pic_num
+        try:
+            channel_num = int(float(channel_val))
+        except Exception:
+            channel_num = int(self.pic_num)
+        d_vec = self.thickness_all.get(int(self.pic_num), self.d)
+        if d_vec is None or len(d_vec) != len(self.data2):
+            d_vec = np.asarray([float(layer['d'][0]) for layer in self.layer_definitions[:len(self.data2)]], dtype=float)
+        else:
+            d_vec = np.asarray(d_vec, dtype=float).squeeze()
+
+        if not params.get('ls', True):
             cache_key = self._get_process_plot_cache_key(ls_mode=False)
             cached = self.process_plot_cache.get(cache_key)
             if cached is not None:
@@ -3227,13 +3483,12 @@ class inv_Window(QMainWindow, inv_w):
                     cached["t_temp1"],
                     cached["A"],
                     self.plot_loc,
-                    int(self.channel_name[self.pic_num]),
+                    channel_num,
                     draw_mode_lines=False,
                 )
                 return
-            # self.disp_scene.clear()
-            c_temp1 = np.linspace(self.params['vmin'], self.params['vmax'], 100) / 1000
-            t_temp1 = 1 / np.linspace(self.params['fmin'], self.params['fmax'], 100)
+            c_temp1 = np.linspace(params['vmin'], params['vmax'], 100) / 1000
+            t_temp1 = 1 / np.linspace(max(float(params['fmin']), 1e-4), max(float(params['fmax']), 0.2), 100)
             c_temp = np.tile(c_temp1, (100, 1))
             t_temp = np.tile(t_temp1, (100, 1))
             c_temp = np.reshape(c_temp, (100 * 100))
@@ -3241,19 +3496,20 @@ class inv_Window(QMainWindow, inv_w):
             t_temp = np.reshape(t_temp, (100 * 100))
             c_list = numpy2tensor(c_temp)
             t_list = numpy2tensor(t_temp)
-            self.beta = self.data2
-            if self.params['inittal_method'] == 'Brocher':
-                # 计算 alpha 和 rho 的 numpy 数组
+            self.beta = np.asarray(self.data2, dtype=float)
+            if params.get('inittal_method', 'Brocher') == 'Brocher':
                 self.alpha = 0.9409 + 2.0947 * self.beta - 0.8206 * self.beta ** 2 + 0.2683 * self.beta ** 3 - 0.0251 * self.beta ** 4
                 self.rho = 1.6612 * self.alpha - 0.4721 * self.alpha ** 2 + 0.0671 * self.alpha ** 3 - 0.0043 * self.alpha ** 4 + 0.000106 * self.alpha ** 5
             else:
                 self.alpha = self.beta * 1.73
-                self.rho = 0.54 * self.alpha+ 0.25
-            F = _surf96_vector_gpu.dltar_vector(c_list, t_list, self.d, self.alpha, self.beta, self.rho, 2,
-                                                -1, device=torch.device("cuda" if torch.cuda.is_available() else 'cpu'))
+                self.rho = 0.54 * self.alpha + 0.25
+            req_dev = str(params.get("device", "cuda")).strip().lower()
+            use_dev = torch.device("cuda" if (req_dev != "cpu" and torch.cuda.is_available()) else "cpu")
+            F = _surf96_vector_gpu.dltar_vector(c_list, t_list, d_vec, self.alpha, self.beta, self.rho, 2,
+                                                -1, device=use_dev)
             A = np.array(F.cpu().reshape((100, 100)))
 
-            self.velocity_model2call = np.vstack((self.d, self.alpha, self.beta, self.rho))
+            self.velocity_model2call = np.vstack((d_vec, self.alpha, self.beta, self.rho))
             self._remember_process_plot_cache(cache_key, {
                 "alpha": np.asarray(self.alpha, dtype=float).copy(),
                 "rho": np.asarray(self.rho, dtype=float).copy(),
@@ -3267,7 +3523,7 @@ class inv_Window(QMainWindow, inv_w):
                 t_temp1,
                 A,
                 self.plot_loc,
-                int(self.channel_name[self.pic_num]),
+                channel_num,
                 draw_mode_lines=False,
             )
         else:
@@ -3281,56 +3537,32 @@ class inv_Window(QMainWindow, inv_w):
                     cached["t_list"],
                     0,
                     self.plot_loc,
-                    int(self.channel_name[self.pic_num]),
+                    channel_num,
                     cached["c_all"],
                     cached["t_list"],
                 )
                 return
-            c_temp1 = np.linspace(self.params['vmin'], self.params['vmax']+500, 50)/1000
-            t_temp1 = 1 / np.linspace(self.params['fmin'], self.params['fmax'], 50)
-            c_temp = np.tile(c_temp1, (50, 1))
-            t_temp = np.tile(t_temp1, (50, 1))
-            c_temp = np.reshape(c_temp, (50 * 50))
-            t_temp = t_temp.T
-            t_temp = np.reshape(t_temp, (50 * 50))
-            c_list = numpy2tensor(c_temp)
-            t_list = numpy2tensor(t_temp)
-            # 假设 self.data2 是已经存在的 numpy 数组
-            self.beta = np.array(self.data2)  # 转换为 numpy 数组
-            if self.params['inittal_method'] == 'Brocher':
-                # 计算 alpha 和 rho 的 numpy 数组
+            self.beta = np.asarray(self.data2, dtype=float)
+            if params.get('inittal_method', 'Brocher') == 'Brocher':
                 self.alpha = 0.9409 + 2.0947 * self.beta - 0.8206 * self.beta ** 2 + 0.2683 * self.beta ** 3 - 0.0251 * self.beta ** 4
                 self.rho = 1.6612 * self.alpha - 0.4721 * self.alpha ** 2 + 0.0671 * self.alpha ** 3 - 0.0043 * self.alpha ** 4 + 0.000106 * self.alpha ** 5
             else:
                 self.alpha = self.beta * 1.73
-                self.rho = 0.54 * self.alpha+ 0.25
-            self.d = self.d.squeeze()
-            # F = _surf96_vector_gpu.dltar_vector(c_list, t_list, self.d, self.alpha, self.beta, self.rho, 2,
-            #                                     -1, device=torch.device("cuda" if torch.cuda.is_available() else 'cpu'))
-            # A = np.array(F.cpu().reshape((50, 50)))
-            modes = split_dispersion_modes_2xn(self.plot_loc, max_modes=self.params.get('max_mode', 3))
+                self.rho = 0.54 * self.alpha + 0.25
+            modes = split_dispersion_modes_2xn(self.plot_loc, max_modes=params.get('max_mode', 3))
             c_all = []
             _warmup_surf96_safe()
-            for mode in range(len(modes)):
-                c = gsurf96.surf96(
-                    self.t_list,  # period array
-                    self.d, self.alpha, self.beta, self.rho,
-                    itype=0,  # 相速度
-                    mode=mode,  # 阶次，如 0, 1, 20
-                )
-
+            for mode in range(max(len(modes), 1)):
+                try:
+                    c = gsurf96.surf96(
+                        self.t_list,
+                        d_vec, self.alpha, self.beta, self.rho,
+                        itype=0,
+                        mode=mode,
+                    )
+                except Exception:
+                    c = np.full_like(self.t_list, np.nan, dtype=float)
                 c_all.append(c)
-            # c1 = np.empty_like(c_temp, dtype=float)
-            #
-            # for i in range(len(c_temp)):
-            #     c1[i] = gsurf96.dltar4(
-            #         c_temp[i],
-            #         t_temp[i],
-            #         self.d, self.alpha, self.beta, self.rho,
-            #         -1
-            #     )
-            # A = np.array(c1.reshape((100, 100)))
-            # self.pro_plot.plot(c_temp1, t_temp1, A, self.plot_loc, int(self.channel_name[self.pic_num]),c_all, self.t_list, )
             c_all = np.asarray(c_all, dtype=float)
             t_cache = np.asarray(self.t_list, dtype=float)
             self._remember_process_plot_cache(cache_key, {
@@ -3339,7 +3571,7 @@ class inv_Window(QMainWindow, inv_w):
                 "c_all": c_all.copy(),
                 "t_list": t_cache.copy(),
             })
-            self.pro_plot.plot(c_all, self.t_list, 0, self.plot_loc, int(self.channel_name[self.pic_num]), c_all, self.t_list)
+            self.pro_plot.plot(c_all, self.t_list, 0, self.plot_loc, channel_num, c_all, self.t_list)
 
     def _trigger_render(self):
         """触发渲染流程：更新显示框并调用异步渲染任务"""
@@ -3393,40 +3625,59 @@ class inv_Window(QMainWindow, inv_w):
             pass
 
     def closeEvent(self, event):
-        """窗口关闭时释放资源"""
+        """窗口关闭时释放资源并安全停止后台反演线程"""
+        if hasattr(self, "timer") and self.timer.isActive():
+            self.timer.stop()
+        for t in list(getattr(self, "active_threads", [])):
+            try:
+                if t.isRunning():
+                    t.requestInterruption()
+                    t.wait(2000)
+            except Exception:
+                pass
         if hasattr(self, 'sa'):
             self.callback(self.sa)
-        # plt.close(self.static_fig)
         super().closeEvent(event)
 
     def plot_res(self, data, task_id):
-        self.res_all[int(task_id)] = data
+        data_arr = np.asarray(data, dtype=float).reshape(-1)
+        task_id = int(task_id)
+        if self.res_all.ndim != 2 or self.res_all.shape[1] != data_arr.size or task_id >= self.res_all.shape[0]:
+            n_rows = max(len(self.disp_temp_all), task_id + 1, self.res_all.shape[0] if self.res_all.ndim == 2 else 1)
+            new_res = np.zeros((n_rows, data_arr.size), dtype=float)
+            if self.res_all.ndim == 2 and self.res_all.shape[1] == data_arr.size:
+                new_res[:self.res_all.shape[0]] = self.res_all
+            self.res_all = new_res
+        self.res_all[task_id] = data_arr
         self.process_plot_cache = {
             k: v for k, v in self.process_plot_cache.items()
-            if int(k[1]) != int(task_id)
+            if int(k[1]) != task_id
         }
-        if int(task_id) not in self.thickness_all and self.d is not None:
-            self.thickness_all[int(task_id)] = np.asarray(self.d, dtype=float).copy()
-        # self.create_plot_canvas()
+        if task_id not in self.thickness_all and self.d is not None:
+            self.thickness_all[task_id] = np.asarray(self.d, dtype=float).copy()
+        d_vec = self.thickness_all.get(task_id, self.d)
+        if d_vec is None or len(d_vec) != data_arr.size:
+            d_vec = np.asarray([float(layer['d'][0]) for layer in self.layer_definitions[:data_arr.size]], dtype=float)
+        else:
+            d_vec = np.asarray(d_vec, dtype=float).reshape(-1)
         self.count += 1
         self.beta4call = self.res_all
         self.alpha4call = 0.9409 + 2.0947 * self.beta4call - 0.8206 * self.beta4call ** 2 + 0.2683 * self.beta4call ** 3 - 0.0251 * self.beta4call ** 4
         self.rho4call = 1.6612 * self.alpha4call - 0.4721 * self.alpha4call ** 2 + 0.0671 * self.alpha4call ** 3 - 0.0043 * self.alpha4call ** 4 + 0.000106 * self.alpha4call ** 5
-        self.d4call = np.ones_like(self.beta4call)[:] * self.d
-        velocity_model2call = np.stack((self.d4call, self.alpha4call, self.beta4call, self.rho4call)).transpose(1, 0, 2)
-        self.callback(velocity_model2call)
-        if task_id == self.pic_num:
-            self.data2 = data
-            # print(task_id)
-        # print(data.shape)
+        self.d4call = np.broadcast_to(d_vec, self.beta4call.shape).copy()
+        try:
+            velocity_model2call = np.stack((self.d4call, self.alpha4call, self.beta4call, self.rho4call)).transpose(1, 0, 2)
+            self.callback(velocity_model2call)
+        except Exception as exc:
+            print(f"Callback update error: {exc}")
+        if task_id == int(getattr(self, "pic_num", 0)):
+            self.data2 = data_arr
 
     def update_inv_progress(self, value):
         # 更新进度条的值
-        self.dispbar.setValue(value)
+        self.dispbar.setValue(max(0, min(int(value), self.dispbar.maximum())))
 
     def create_plot_canvas(self):
-        # while True:
-        # try:
         if not self.disp_temp_all or np.asarray(self.res_all).size == 0:
             QMessageBox.information(
                 self,
@@ -3435,44 +3686,49 @@ class inv_Window(QMainWindow, inv_w):
             )
             return
         x_keys = extract_numeric_keys(self.disp_temp_all)
-        if not all(isinstance(k, (int, float)) for k in x_keys):
-            raise ValueError("The picked-dispersion keys must be numeric")
+        if len(x_keys) == 0:
+            QMessageBox.warning(self, "Profile plot", "The picked-dispersion keys must be numeric.")
+            return
 
-        x_orig = np.array(x_keys, dtype=float)
-        v_matrix = np.array(self.res_all, dtype=float)  # 强制转换为浮点矩阵
+        v_matrix = np.asarray(self.res_all, dtype=float)
+        if v_matrix.ndim == 1:
+            v_matrix = v_matrix[np.newaxis, :]
+        n_stations = min(len(x_keys), v_matrix.shape[0])
+        x_orig = np.asarray(x_keys[:n_stations], dtype=float)
+        v_matrix = v_matrix[:n_stations]
 
-        # 校验层定义数据
         if not all('d' in layer for layer in self.layer_definitions):
             raise KeyError("Every layer definition must contain a 'd' field")
 
-        # 计算累积深度
         depths = [float(layer['d'][0]) for layer in self.layer_definitions]
-        total_depth = sum(depths)
+        total_depth = max(sum(depths), 1e-4)
         y_orig = np.linspace(0, total_depth, v_matrix.shape[-1])
 
-        interpolate_method = 'linear'
+        if n_stations < 2:
+            x_center = float(x_orig[0])
+            x_new = np.linspace(x_center - 0.5, x_center + 0.5, 40)
+            y_new = np.linspace(y_orig.min(), y_orig.max(), 200)
+            v_col = np.interp(y_new, y_orig, np.nan_to_num(v_matrix[0], nan=0.0))
+            v_interp = np.tile(v_col, (len(x_new), 1))
+        else:
+            sort_x = np.argsort(x_orig)
+            x_orig = x_orig[sort_x]
+            v_matrix = v_matrix[sort_x]
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                interp_func = RegularGridInterpolator(
+                    (x_orig, y_orig),
+                    v_matrix,
+                    method='linear',
+                    bounds_error=False,
+                    fill_value=np.nan
+                )
+            x_new = np.linspace(x_orig.min(), x_orig.max(), 200)
+            y_new = np.linspace(y_orig.min(), y_orig.max(), 200)
+            x_grid, y_grid = np.meshgrid(x_new, y_new, indexing='ij')
+            points = np.column_stack((x_grid.ravel(), y_grid.ravel()))
+            v_interp = np.nan_to_num(interp_func(points), nan=0.0).reshape(x_grid.shape)
 
-        # 创建插值器
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")  # 忽略可能的网格警告
-            interp_func = RegularGridInterpolator(
-                (x_orig, y_orig),
-                v_matrix,
-                method=interpolate_method,
-                bounds_error=False,
-                fill_value=np.nan
-            )
-
-        # 生成新网格（修正np.linspace参数错误）
-        x_new = np.linspace(x_orig.min(), x_orig.max(), 200)
-        y_new = np.linspace(y_orig.min(), y_orig.max(), 200)
-        x_grid, y_grid = np.meshgrid(x_new, y_new, indexing='ij')  # 确保索引正确
-
-        # 执行插值并处理NaN
-        points = np.column_stack((x_grid.ravel(), y_grid.ravel()))
-        v_interp = interp_func(points)
-        v_interp = np.nan_to_num(v_interp, nan=0.0)  # 将NaN替换为0
-        v_interp = v_interp.reshape(x_grid.shape)
         smooth_size = int(self.params.get("inv_profile_smooth", 1))
         if smooth_size > 1:
             if smooth_size % 2 == 0:
@@ -3554,6 +3810,7 @@ class run_inv(QThread):
     progress_data2 = pyqtSignal(np.ndarray, int)
     progress_text = pyqtSignal(str)
     finished_signal = pyqtSignal(int)
+    error_signal = pyqtSignal(int, str)
 
     def __init__(self, task_id, params, target, layer_definitions):
         super().__init__()
@@ -3567,8 +3824,11 @@ class run_inv(QThread):
 
     def _make_vs_bounds(self, initial_model):
         initial_model = np.asarray(initial_model, dtype=float)
+        initial_model = np.where(np.isfinite(initial_model) & (initial_model > 0), initial_model, 0.2)
         base_lb = float(self.params.vsrange[0])
         base_ub = float(self.params.vsrange[1])
+        if base_lb > base_ub:
+            base_lb, base_ub = base_ub, base_lb
 
         depth_axis = np.linspace(0.0, 1.0, len(initial_model))
         lower_profile = np.clip(base_lb - 0.05 * depth_axis, 0.75, None)
@@ -3587,6 +3847,8 @@ class run_inv(QThread):
             [0.10, 0.22, 0.34, 0.45],
         )
         low_bound = np.maximum(low_bound, deep_lower_floor)
+        up_bound = np.maximum(up_bound, low_bound + 0.02)
+        low_bound = np.minimum(low_bound, up_bound - 1e-4)
         return numpy2list(low_bound), numpy2list(up_bound)
 
     def _make_thickness_bounds(self, initial_thickness):
@@ -3615,6 +3877,9 @@ class run_inv(QThread):
     def _resample_dispersion_curve(self, t_raw, c_raw):
         t_raw = np.asarray(t_raw, dtype=float)
         c_raw = np.asarray(c_raw, dtype=float)
+        valid = np.isfinite(t_raw) & np.isfinite(c_raw) & (t_raw > 0.0) & (c_raw > 0.0)
+        t_raw = t_raw[valid]
+        c_raw = c_raw[valid]
         n_points = max(8, int(getattr(self.params, "disp_resample_points", 32)))
         resample_mode = str(getattr(self.params, "disp_resample_mode", "logf")).strip().lower()
 
@@ -3625,189 +3890,204 @@ class run_inv(QThread):
         sort_idx = np.argsort(f_raw)
         f_sorted = f_raw[sort_idx]
         c_sorted = c_raw[sort_idx]
+        unique_f, inverse_f = np.unique(f_sorted, return_inverse=True)
+        if unique_f.size != f_sorted.size:
+            c_avg = np.zeros_like(unique_f, dtype=float)
+            counts = np.zeros_like(unique_f, dtype=float)
+            np.add.at(c_avg, inverse_f, c_sorted)
+            np.add.at(counts, inverse_f, 1.0)
+            f_sorted = unique_f
+            c_sorted = c_avg / np.maximum(counts, 1.0)
+
+        t_sorted = 1.0 / np.maximum(f_sorted[::-1], 1.0e-8)
+        c_t_sorted = c_sorted[::-1]
 
         if resample_mode in {"linear_period", "period", "t"}:
-            t_new = np.linspace(float(np.min(t_raw)), float(np.max(t_raw)), n_points)
-            interp_fun = interp1d(t_raw, c_raw, kind='linear', bounds_error=True)
-            c_new = interp_fun(t_new)
+            t_min = float(np.min(t_sorted))
+            t_max = float(np.max(t_sorted))
+            if t_max <= t_min:
+                return t_sorted.copy(), c_t_sorted.copy()
+            t_new = np.linspace(t_min, t_max, n_points)
+            c_new = np.interp(t_new, t_sorted, c_t_sorted)
             return np.asarray(t_new, dtype=float), np.asarray(c_new, dtype=float)
 
-        if float(np.min(f_sorted)) <= 0.0:
-            f_new = np.linspace(float(np.min(f_sorted)), float(np.max(f_sorted)), n_points)
-        elif resample_mode in {"linear_f", "frequency", "f"}:
-            f_new = np.linspace(float(np.min(f_sorted)), float(np.max(f_sorted)), n_points)
-        else:
-            f_new = np.geomspace(float(np.max(f_sorted)), float(np.min(f_sorted)), n_points)[::-1]
+        f_min = float(np.min(f_sorted))
+        f_max = float(np.max(f_sorted))
+        if f_max <= f_min:
+            return t_sorted.copy(), c_t_sorted.copy()
 
-        interp_fun = interp1d(f_sorted, c_sorted, kind='linear', bounds_error=True)
-        c_new = interp_fun(f_new)
+        if f_min <= 0.0:
+            f_new = np.linspace(f_min, f_max, n_points)
+        elif resample_mode in {"linear_f", "frequency", "f"}:
+            f_new = np.linspace(f_min, f_max, n_points)
+        else:
+            f_new = np.geomspace(f_max, f_min, n_points)[::-1]
+
+        c_new = np.interp(f_new, f_sorted, c_sorted)
         t_new = 1.0 / np.maximum(f_new, 1.0e-8)
         period_idx = np.argsort(t_new)
         return np.asarray(t_new[period_idx], dtype=float), np.asarray(c_new[period_idx], dtype=float)
 
     def run(self):
-        # try:
-        inv_object = self.inv_object
-        invert_thickness = self.invert_thickness
-        mode_info = (
-            f"Task {self.task_id}: inv_object={inv_object}, "
-            f"invert_thickness={invert_thickness}"
-        )
-        print(mode_info)
-        self.progress_text.emit(mode_info)
-        if not self.params.ls:
-            callback_plotdata = self.progress_data.emit
-            callback_plotdata1 = self.progress_data1.emit
-            callback_plotdata2 = self.progress_data2.emit if invert_thickness else (lambda *args, **kwargs: None)
-            print(f"Task {self.task_id} started")
-            INV = grad_cal(
-                self.params,
-                self.target,
-                AK135_data=[],
-                device=torch.device("cuda" if torch.cuda.is_available() else 'cpu')
+        try:
+            inv_object = self.inv_object
+            invert_thickness = self.invert_thickness
+            mode_info = (
+                f"Task {self.task_id}: inv_object={inv_object}, "
+                f"invert_thickness={invert_thickness}"
             )
-            # 实际调用
-            INV.inv_pro(
-                self.layer_definitions,
-                callback_plotdata,
-                callback_plotdata1,
-                callback_plotdata2,
-                self.task_id
-            )
+            print(mode_info)
+            self.progress_text.emit(mode_info)
+            target_arr = np.asarray(self.target, dtype=float)
+            if target_arr.ndim != 2 or target_arr.shape[0] < 2 or target_arr.shape[1] < 2:
+                raise ValueError("Selected dispersion curve is empty or has too few points.")
 
-            print(f"Task {self.task_id} completed")
-            self.finished_signal.emit(self.task_id)  # 任务完成，发送信号
-            # except Exception as e:
-            #     print(f"ERROR in thread: {str(e)}")
-        else:
-            callback_plotdata = self.progress_data.emit
-            callback_plotdata1 = self.progress_data1.emit
-            callback_plotdata2 = self.progress_data2.emit if invert_thickness else (lambda *args, **kwargs: None)
-            d, initial_model, _ = map(list, zip(*[(layer['d'], layer['vs'], layer['density']) for layer in
-                                                  self.layer_definitions]))
-            self.t = {}
-            self.c = {}
-            self.d = np.array(d)[:, 0]
-            if invert_thickness:
-                callback_plotdata2(self.d, self.task_id)
-            self.initial_model = np.mean(np.array(initial_model), axis=-1) / 1000
-            max_mode = getattr(self.params, "max_mode", 3)
-            all_targets = split_dispersion_modes_2xn(self.target, max_modes=None)
-            targets = split_dispersion_modes_2xn(self.target, max_modes=max_mode)
-            detected_modes = len(all_targets)
-            used_modes = len(targets)
-            mode_msg = (
-                f"Task {self.task_id}: detected {detected_modes} mode(s), "
-                f"using {used_modes} mode(s) for inversion (max_mode={max_mode})"
-            )
-            print(mode_msg)
-            self.progress_text.emit(mode_msg)
-            for split_idx, mode_arr in targets.items():
-                c_dbg, f_dbg = mode_arr
-                c_dbg = np.asarray(c_dbg, dtype=float)
-                f_dbg = np.asarray(f_dbg, dtype=float)
-                inv_mode_id = len(targets) - int(split_idx) - 1
-                dbg_msg = (
-                    f"Task {self.task_id}: split_mode[{int(split_idx)}] -> inv_mode[{inv_mode_id}], "
-                    f"points={len(c_dbg)}, "
-                    f"f=[{float(np.min(f_dbg)):.3f}, {float(np.max(f_dbg)):.3f}] Hz, "
-                    f"v_median={float(np.median(c_dbg)):.3f} m/s"
+            if not self.params.ls:
+                callback_plotdata = self.progress_data.emit
+                callback_plotdata1 = self.progress_data1.emit
+                callback_plotdata2 = self.progress_data2.emit if invert_thickness else (lambda *args, **kwargs: None)
+                print(f"Task {self.task_id} started")
+                req_device = str(getattr(self.params, "device", "cuda")).strip().lower()
+                use_cuda = (
+                    torch.cuda.is_available()
+                    and (req_device != "cpu")
+                    and (not getattr(self.params, "cpu_only", False))
                 )
-                print(dbg_msg)
-                self.progress_text.emit(dbg_msg)
-            for i in range(len(targets)):
-                c_raw, t_raw = targets[i]
-
-                t_raw = 1 / np.array(t_raw)  # 周期
-                c_raw = np.array(c_raw) / 1000  # km/s
-
-                # 排序（防止顺序混乱）
-                idx = np.argsort(t_raw)
-                t_raw = t_raw[idx]
-                c_raw = c_raw[idx]
-
-                # 新的周期采样（加密 3 倍）
-                t_new, _ = self._resample_dispersion_curve(t_raw, c_raw)
-
-                # 插值
-                f_interp = interp1d(
-                    t_raw,
-                    c_raw,
-                    kind='linear',  # 或 'cubic'
-                    bounds_error=True  # 禁止外推
+                device = torch.device("cuda" if use_cuda else "cpu")
+                INV = grad_cal(
+                    self.params,
+                    target_arr,
+                    AK135_data=[],
+                    device=device,
                 )
-
-                c_new = f_interp(t_new)
-
-                # 存入反演结构
-                self.t[len(targets)-i-1] = t_new
-                self.c[len(targets)-i-1] = c_new
-                mapped_msg = (
-                    f"Task {self.task_id}: inv_mode[{len(targets)-i-1}] "
-                    f"uses split_mode[{i}] after resample, "
-                    f"points={len(c_new)}, "
-                    f"T=[{float(np.min(t_new)):.4f}, {float(np.max(t_new)):.4f}] s, "
-                    f"V=[{float(np.min(c_new) * 1000.0):.3f}, {float(np.max(c_new) * 1000.0):.3f}] m/s"
+                INV.inv_pro(
+                    self.layer_definitions,
+                    callback_plotdata,
+                    callback_plotdata1,
+                    callback_plotdata2,
+                    self.task_id,
+                    stop_check=self.isInterruptionRequested,
                 )
-                print(mapped_msg)
-                self.progress_text.emit(mapped_msg)
-            low_bound, ub_bound = self._make_vs_bounds(self.initial_model)
-            d_low_bound, d_up_bound = self._make_thickness_bounds(self.d)
-            _warmup_surf96_safe()
-            # _ = invert_surf96(self.initial_model, self.d, self.t, self.c, low_bound, ub_bound, callback_plotdata,
-            #                   callback_plotdata1, self.task_id)
-            # best = invert_surf96_multistart(
-            #     self.initial_model,
-            #     self.d,
-            #     self.t,
-            #     self.c,
-            #     low_bound,
-            #     ub_bound,
-            #     callback_plotdata,
-            #     callback_plotdata1,
-            #     self.task_id,
-            #     nstart=50,  # ★ MC 次数
-            # )
-            best = invert_surf96_adaptive_mc(
-                self.initial_model,
-                self.d,
-                self.t,
-                self.c,
-                low_bound,
-                ub_bound,
-                callback_plotdata,
-                callback_plotdata1,
-                self.task_id,
-                inv_object=inv_object,
-                d_low_bound=d_low_bound,
-                d_up_bound=d_up_bound,
-                nstart=self.params.step_size,  # 每一轮 MC 数
-                n_round=getattr(self.params, "mc_rounds", self.params.step),
-                init_scale=self.params.lr,  # 初始扰动幅度（±30%）
-                scale_decay=self.params.gamma,  # 每轮缩小
-            )
-            if isinstance(best, dict):
-                if not invert_thickness:
-                    best["thickness"] = None
-                if invert_thickness and best.get("thickness") is not None:
-                    old_d = np.asarray(self.d, dtype=float).copy()
-                    self.d = np.asarray(best["thickness"], dtype=float)
-                    delta_d = self.d - old_d
-                    thickness_msg = (
-                        f"Task {self.task_id}: thickness update\n"
-                        f"initial={np.array2string(old_d, precision=4)}\n"
-                        f"final={np.array2string(self.d, precision=4)}\n"
-                        f"delta={np.array2string(delta_d, precision=4)}"
-                    )
-                    print(thickness_msg)
-                    self.progress_text.emit(thickness_msg)
+                print(f"Task {self.task_id} completed")
+            else:
+                callback_plotdata = self.progress_data.emit
+                callback_plotdata1 = self.progress_data1.emit
+                callback_plotdata2 = self.progress_data2.emit if invert_thickness else (lambda *args, **kwargs: None)
+                d, initial_model, _ = map(list, zip(*[(layer['d'], layer['vs'], layer['density']) for layer in
+                                                      self.layer_definitions]))
+                self.t = {}
+                self.c = {}
+                self.d = np.array(d, dtype=float)[:, 0]
+                if invert_thickness:
                     callback_plotdata2(self.d, self.task_id)
-                if best.get("model") is not None:
-                    callback_plotdata(np.asarray(best["model"], dtype=float), self.task_id)
-                    callback_plotdata1(self.task_id)
-            self.finished_signal.emit(self.task_id)
+                self.initial_model = np.mean(np.array(initial_model, dtype=float), axis=-1) / 1000.0
+                max_mode = getattr(self.params, "max_mode", 3)
+                all_targets = split_dispersion_modes_2xn(target_arr, max_modes=None)
+                targets = split_dispersion_modes_2xn(target_arr, max_modes=max_mode)
+                if not targets:
+                    raise ValueError("No valid dispersion mode points detected for least-squares inversion.")
+                detected_modes = len(all_targets)
+                used_modes = len(targets)
+                mode_msg = (
+                    f"Task {self.task_id}: detected {detected_modes} mode(s), "
+                    f"using {used_modes} mode(s) for inversion (max_mode={max_mode})"
+                )
+                print(mode_msg)
+                self.progress_text.emit(mode_msg)
+                for split_idx, mode_arr in targets.items():
+                    c_dbg, f_dbg = mode_arr
+                    c_dbg = np.asarray(c_dbg, dtype=float)
+                    f_dbg = np.asarray(f_dbg, dtype=float)
+                    inv_mode_id = len(targets) - int(split_idx) - 1
+                    dbg_msg = (
+                        f"Task {self.task_id}: split_mode[{int(split_idx)}] -> inv_mode[{inv_mode_id}], "
+                        f"points={len(c_dbg)}, "
+                        f"f=[{float(np.min(f_dbg)):.3f}, {float(np.max(f_dbg)):.3f}] Hz, "
+                        f"v_median={float(np.median(c_dbg)):.3f} m/s"
+                    )
+                    print(dbg_msg)
+                    self.progress_text.emit(dbg_msg)
+                for i in range(len(targets)):
+                    c_raw, f_raw = targets[i]
+                    f_raw = np.asarray(f_raw, dtype=float)
+                    c_raw = np.asarray(c_raw, dtype=float)
+                    valid = np.isfinite(f_raw) & np.isfinite(c_raw) & (f_raw > 0.0) & (c_raw > 0.0)
+                    f_raw = f_raw[valid]
+                    c_raw = c_raw[valid]
+                    if f_raw.size == 0:
+                        continue
 
-            # invert_surf96(initial_model,initial_d, nlayers, t_dict, obs_dict)
+                    t_raw = 1.0 / f_raw  # period (s)
+                    c_raw = c_raw / 1000.0  # km/s
+                    t_new, c_new = self._resample_dispersion_curve(t_raw, c_raw)
+                    if t_new.size == 0:
+                        continue
+
+                    inv_mode_idx = len(targets) - i - 1
+                    self.t[inv_mode_idx] = t_new
+                    self.c[inv_mode_idx] = c_new
+                    mapped_msg = (
+                        f"Task {self.task_id}: inv_mode[{inv_mode_idx}] "
+                        f"uses split_mode[{i}] after resample, "
+                        f"points={len(c_new)}, "
+                        f"T=[{float(np.min(t_new)):.4f}, {float(np.max(t_new)):.4f}] s, "
+                        f"V=[{float(np.min(c_new) * 1000.0):.3f}, {float(np.max(c_new) * 1000.0):.3f}] m/s"
+                    )
+                    print(mapped_msg)
+                    self.progress_text.emit(mapped_msg)
+
+                if not self.t:
+                    raise ValueError("No valid dispersion mode points remained after resampling.")
+
+                low_bound, ub_bound = self._make_vs_bounds(self.initial_model)
+                d_low_bound, d_up_bound = self._make_thickness_bounds(self.d)
+                _warmup_surf96_safe()
+                best = invert_surf96_adaptive_mc(
+                    self.initial_model,
+                    self.d,
+                    self.t,
+                    self.c,
+                    low_bound,
+                    ub_bound,
+                    callback_plotdata,
+                    callback_plotdata1,
+                    self.task_id,
+                    inv_object=inv_object,
+                    d_low_bound=d_low_bound,
+                    d_up_bound=d_up_bound,
+                    nstart=max(1, int(getattr(self.params, "step_size", 32))),
+                    n_round=max(1, int(getattr(self.params, "mc_rounds", 4))),
+                    init_scale=float(getattr(self.params, "lr", 0.3)),
+                    scale_decay=float(getattr(self.params, "gamma", 0.5)),
+                    stop_flag=self.isInterruptionRequested,
+                )
+                if isinstance(best, dict):
+                    if not invert_thickness:
+                        best["thickness"] = None
+                    if invert_thickness and best.get("thickness") is not None:
+                        old_d = np.asarray(self.d, dtype=float).copy()
+                        self.d = np.asarray(best["thickness"], dtype=float)
+                        delta_d = self.d - old_d
+                        thickness_msg = (
+                            f"Task {self.task_id}: thickness update\n"
+                            f"initial={np.array2string(old_d, precision=4)}\n"
+                            f"final={np.array2string(self.d, precision=4)}\n"
+                            f"delta={np.array2string(delta_d, precision=4)}"
+                        )
+                        print(thickness_msg)
+                        self.progress_text.emit(thickness_msg)
+                        callback_plotdata2(self.d, self.task_id)
+                    if best.get("model") is not None:
+                        callback_plotdata(np.asarray(best["model"], dtype=float), self.task_id)
+                        callback_plotdata1(self.task_id)
+        except Exception as exc:
+            import traceback
+            traceback.print_exc()
+            err_msg = f"Task {self.task_id} failed: {exc}"
+            self.progress_text.emit(err_msg)
+            self.error_signal.emit(self.task_id, str(exc))
+        finally:
+            self.finished_signal.emit(self.task_id)
             
 class RenderTask(QRunnable):
     """异步渲染任务"""
@@ -3868,6 +4148,10 @@ class pick_Window(QMainWindow, pick_w):
         self.E_all = None
         self.extent = None
         self.pic_num = 0
+        self.centerline_curves = []
+        self.centerline_points = []
+        self.pick_probabilities = None
+        self.pick_class_probabilities = None
         if E_allextent and len(E_allextent) >= 2:
             self.E_all = np.asarray(E_allextent[0])
             self.extent = E_allextent[1]
@@ -3881,23 +4165,46 @@ class pick_Window(QMainWindow, pick_w):
         model_path = str(self.params.get("picker_model_path", DEFAULT_MODEL_PATH))
         if os.path.isfile(model_path):
             self.parampath.setText(model_path)
+
         old_left = self.dispshow
-        self.dispshow = InteractiveDispPlot(self)
+        self.dispshow = InteractiveDispPlot(self, show_pick_controls=False)
         self.verticalLayout.replaceWidget(old_left, self.dispshow)
         old_left.deleteLater()
 
         old_right = self.dispshow_2
-        self.dispshow_2 = InteractiveDispPlot(self)
+        self.dispshow_2 = InteractiveDispPlot(self, show_pick_controls=False)
         self.verticalLayout_2.replaceWidget(old_right, self.dispshow_2)
         old_right.deleteLater()
         for widget in (self.dispshow, self.dispshow_2):
-            widget.toggle_interaction_btn.hide()
-            widget.cut_toggle_btn.hide()
+            widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+            widget.set_pick_controls_visible(False)
+
+        self.setMinimumSize(640, 420)
+        if self.width() < 960 or self.height() < 560:
+            self.resize(1040, 580)
+        if hasattr(self, "gridLayout"):
+            self.gridLayout.setColumnStretch(0, 1)
+            self.gridLayout.setColumnStretch(1, 1)
+            self.gridLayout.setRowStretch(0, 0)
+            self.gridLayout.setRowStretch(1, 1)
+        if hasattr(self, "verticalLayout"):
+            self.verticalLayout.setStretch(0, 1)
+            self.verticalLayout.setStretch(1, 0)
+        if hasattr(self, "verticalLayout_2"):
+            self.verticalLayout_2.setStretch(0, 0)
+            self.verticalLayout_2.setStretch(1, 0)
+            self.verticalLayout_2.setStretch(2, 0)
+            self.verticalLayout_2.setStretch(3, 1)
 
         # 连接信号槽
         self.plotdisp.clicked.connect(self.plot_disp)
         self.pushButton_3.clicked.connect(self.select_file)
-        self.picchose_disp.setPlaceholderText(str(self._source_channel(0)))
+        first_channel = str(self._source_channel(0))
+        self.picchose_disp.setPlaceholderText(first_channel)
+        if self.E_all is not None and self.E_all.size > 0:
+            self.picchose_disp.setText(first_channel)
+            if self.extent is not None:
+                self.dispshow.plot(self.E_all, {}, self.pic_num, self.params, self.extent)
         self.last_disp.clicked.connect(self.turn_last_disp)
         self.paramsload.clicked.connect(self.model_load)
         self.next_disp.clicked.connect(self.turn_next_disp)
@@ -3937,61 +4244,76 @@ class pick_Window(QMainWindow, pick_w):
                 with torch.no_grad():
                     logits = self.net(image)
                     probabilities = torch.softmax(logits, dim=1)
-                class_probabilities.append(probabilities[0, 1:].cpu().numpy().transpose(0, 2, 1))
+                class_probabilities.append(probabilities[0, 1:].cpu().numpy())
                 foreground = probabilities[:, 1:, :, :].sum(dim=1)
-                foreground_probabilities.append(foreground[0].cpu().numpy().T)
+                foreground_probabilities.append(foreground[0].cpu().numpy())
 
             self.pick_class_probabilities = np.asarray(class_probabilities, dtype=np.float32)
             self.pick_probabilities = np.asarray(foreground_probabilities, dtype=np.float32)
             self.centerline_curves = []
             self.centerline_points = []
             masks = []
-            fmin, fmax, vmin, vmax = np.asarray(self.extent, dtype=float)
-            picker_extent = (vmin, vmax, fmin, fmax)
+            primary_threshold = float(self.params.get("pick_threshold", 0.45))
+            primary_min_area = int(self.params.get("pick_min_area", 60))
+            primary_min_width = int(self.params.get("pick_min_width", 16))
+            max_gap = int(self.params.get("pick_max_gap", 4))
+            smooth_sigma = float(self.params.get("pick_smooth_sigma", 1.5))
+            sample_step = int(self.params.get("pick_sample_step", 2))
+
             for probability in self.pick_probabilities:
-                picker_curves, mask = extract_dispersion_centerlines(
+                curves, mask = extract_dispersion_centerlines(
                     probability,
-                    picker_extent,
-                    threshold=float(self.params.get("pick_threshold", 0.45)),
-                    min_area=int(self.params.get("pick_min_area", 60)),
-                    min_width=int(self.params.get("pick_min_width", 16)),
-                    max_gap=int(self.params.get("pick_max_gap", 4)),
-                    smooth_sigma=float(self.params.get("pick_smooth_sigma", 1.5)),
-                    sample_step=int(self.params.get("pick_sample_step", 2)),
+                    self.extent,
+                    threshold=primary_threshold,
+                    min_area=primary_min_area,
+                    min_width=primary_min_width,
+                    max_gap=max_gap,
+                    smooth_sigma=smooth_sigma,
+                    sample_step=sample_step,
                 )
-                curves = [curve[:, [1, 0]] for curve in picker_curves]
+                if not curves:
+                    for fb_thresh, fb_area, fb_width in ((0.35, 30, 8), (0.25, 16, 6)):
+                        curves, mask = extract_dispersion_centerlines(
+                            probability,
+                            self.extent,
+                            threshold=min(primary_threshold, fb_thresh),
+                            min_area=min(primary_min_area, fb_area),
+                            min_width=min(primary_min_width, fb_width),
+                            max_gap=max_gap,
+                            smooth_sigma=smooth_sigma,
+                            sample_step=sample_step,
+                        )
+                        if curves:
+                            break
                 self.centerline_curves.append(curves)
                 self.centerline_points.append(combine_centerlines(curves))
                 masks.append(mask)
             self.sa = np.asarray(masks, dtype=np.uint8)
 
             if not self.picchose_disp.text().strip():
-                self.picchose_disp.setText(str(self._source_channel(0)))
+                self.picchose_disp.setText(str(self._source_channel(self.pic_num)))
+            self.plot_disp()
             self.plot_picked()
             self.callback(self.centerline_points)
+            picked_count = int(len(self.centerline_points[self.pic_num])) if self.pic_num < len(self.centerline_points) else 0
+            if hasattr(self, "statusbar") and self.statusbar is not None:
+                self.statusbar.showMessage(
+                    f"Picked {len(self.centerline_curves)} channel(s); current channel points: {picked_count}"
+                )
         except Exception as exc:
             QMessageBox.warning(self, "Picking error", f"U-Net picking failed: {type(exc).__name__}: {exc}")
 
     def data_resize(self):
-        data = self.E_all
-        # 1. 数据归一化到 [0, 1]
-        # normalized_data = (data - np.min(data)) / (np.max(data) - np.min(data))
-        # 输入数据形状：(n, H, W, C)
-        # 混合精度计算（节省显存）
-        if data.dtype == np.float32:
-            min_vals = np.min(data, axis=(1, 2), keepdims=True).astype(np.float16)
-            max_vals = np.max(data, axis=(1, 2), keepdims=True).astype(np.float16)
-        else:
-            min_vals = np.min(data, axis=(1, 2), keepdims=True)  # 沿空间维度计算
-            max_vals = np.max(data, axis=(1, 2), keepdims=True)
+        data = np.nan_to_num(np.asarray(self.E_all, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+        min_vals = np.min(data, axis=(1, 2), keepdims=True)
+        max_vals = np.max(data, axis=(1, 2), keepdims=True)
         epsilon = 1e-8
-        normalized_data = np.clip((data - min_vals) / (max_vals - min_vals + epsilon), 0, 1)
-        # normalized_data = (data - min_vals) / (max_vals - min_vals + 1e-8)  # 防止除零
+        normalized_data = np.clip((data - min_vals) / (max_vals - min_vals + epsilon), 0.0, 1.0)
         cmap = plt.cm.get_cmap('viridis')
-        rgb_data = cmap(normalized_data)[:, :, :, :3]  # 忽略Alpha通道，得到形状为 (H, W, 3)
+        rgb_data = cmap(normalized_data)[:, :, :, :3]  # 忽略Alpha通道，得到形状为 (N, H, W, 3)
 
         rgb_data_uint8 = (rgb_data * 255).astype(np.uint8)
-        E_tensor = torch.tensor(rgb_data_uint8, dtype=torch.float) / 255
+        E_tensor = torch.tensor(rgb_data_uint8, dtype=torch.float32) / 255.0
         original_tensor = E_tensor.permute(0, 3, 2, 1)
 
         # 使用双线性插值
@@ -4002,9 +4324,6 @@ class pick_Window(QMainWindow, pick_w):
             align_corners=False
         )
         self.inputtensor = resized_tensor.permute(0, 3, 2, 1)
-        # self.inputtensor = torch.flip(self.inputtensor, dims=[1])
-        # resized_tensor = resized_tensor.int()
-        # self.resized_tensor = resized_tensor.permute(0, 2, 3, 1)
         self.data_loader = DataLoader(resized_tensor, batch_size=1, shuffle=False)
 
     def model_load(self):
@@ -4089,7 +4408,7 @@ class pick_Window(QMainWindow, pick_w):
         self.picchose_disp.setText(str(self._source_channel(self.pic_num)))  # 同步显示框
         self.plot_disp()  # 调用渲染方法
 
-        if hasattr(self, 'sa'):
+        if getattr(self, 'centerline_points', None):
             self.plot_picked()
 
     def plot_disp(self):
@@ -4106,7 +4425,7 @@ class pick_Window(QMainWindow, pick_w):
         if self.E_all is None or len(self.E_all) == 0:
             QMessageBox.warning(self, "Notice", "No dispersion images are available.")
             return
-        if not hasattr(self, 'centerline_points') or not self.centerline_points:
+        if not getattr(self, 'centerline_points', None):
             return
         if not self._validate_input():
             return
@@ -4114,7 +4433,20 @@ class pick_Window(QMainWindow, pick_w):
             return
         key = str(self._source_channel(self.pic_num))
         picked = {key: self.centerline_points[self.pic_num]}
-        self.dispshow_2.plot(self.E_all, picked, self.pic_num, self.params, self.extent)
+        curves = (
+            self.centerline_curves[self.pic_num]
+            if getattr(self, 'centerline_curves', None) and self.pic_num < len(self.centerline_curves)
+            else None
+        )
+        self.dispshow_2.plot(
+            self.E_all,
+            picked,
+            self.pic_num,
+            self.params,
+            self.extent,
+            curves=curves,
+            title_suffix="Disp Picked",
+        )
 
     def _validate_input(self):
         """输入验证"""
@@ -4537,6 +4869,22 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self.annotations = []
         self.setup_signals()
         self._translate_ui_buttons_to_english()
+        self.setMinimumSize(960, 620)
+        if hasattr(self, "horizontalLayout_13"):
+            self.horizontalLayout_13.setStretch(0, 2)
+            self.horizontalLayout_13.setStretch(1, 3)
+            self.horizontalLayout_13.setStretch(2, 3)
+            self.horizontalLayout_13.setStretch(3, 2)
+        if hasattr(self, "verticalLayout_4"):
+            self.verticalLayout_4.setStretch(0, 0)
+            self.verticalLayout_4.setStretch(1, 1)
+            self.verticalLayout_4.setStretch(2, 0)
+        if hasattr(self, "verticalLayout_3"):
+            self.verticalLayout_3.setStretch(0, 0)
+            self.verticalLayout_3.setStretch(1, 1)
+            self.verticalLayout_3.setStretch(2, 0)
+            self.verticalLayout_3.setStretch(3, 0)
+            self.verticalLayout_3.setStretch(4, 1)
         # self.save_snapshot()
 
     @staticmethod
@@ -4937,9 +5285,21 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         return f, Pxx
 
     def receive_data(self, data):
-        start_channel = int(np.asarray(self.params.get('range', [0]))[0])
+        if not self.E_allextent or len(self.E_allextent) == 0:
+            return
+        params_ref = getattr(self, "params_disp", None) or getattr(self, "params", None) or {}
+        origin = int(params_ref.get('b_ch', (self.params or {}).get('b_ch', 0)))
+        step = max(int(params_ref.get('step', (self.params or {}).get('step', 1))), 1)
+        station_range = (self.params or {}).get('range', params_ref.get('range', [0]))
+        try:
+            start_sta = max(0, int(np.ceil(float(np.asarray(station_range).ravel()[0]) / step)))
+        except (TypeError, ValueError, IndexError):
+            start_sta = 0
+        if getattr(self, "params_all", None) is None:
+            self.params_all = {}
+        self.params_all.setdefault('inv_para', {})
         for i in range(len(self.E_allextent[0])):
-            channel = start_channel + i * int(self.params['step'])
+            channel = origin + (start_sta + i) * step
             self.disp_temp_all[str(channel)] = np.asarray(data[i], dtype=float)
             self.params_all['inv_para']['ML'] = True
 
@@ -5040,28 +5400,20 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             print(f'Application error: {e}')
 
     def open_inv_Window(self):
-        # try:
-        self.params_all.setdefault('inv_para', {})
-        self.params_all['inv_para'] = _prune_inv_params(self.params_all['inv_para'])
-        self.params_all['inv_para'].setdefault('optimizer', 'Adam')
-        self.params_all['inv_para'].setdefault('es', 1e-08)
-        self.params_all['inv_para'].setdefault('init_model_depth', 60.0)
-        self.params_all['inv_para'].setdefault('iter_max', 100.0)
-        self.params_all['inv_para'].setdefault('model_num', 100)
-        self.params_all['inv_para'].setdefault('retry_bad_channel', True)
-        self.params_all['inv_para'].setdefault('retry_nstart_factor', 1.8)
-        self.params_all['inv_para'].setdefault('retry_vsrange_expand', 0.18)
-        self.params_all['inv_para'].setdefault('retry_thickness_expand', 0.12)
-        self.params_all['inv_para'].setdefault('disp_resample_mode', 'logf')
-        self.params_all['inv_para'].setdefault('disp_resample_points', 32)
-        self.params_all['inv_para'].setdefault('inv_profile_smooth', 1)
-        self.params_all['inv_para'].setdefault('device', 'cuda')
-        self.params_all['inv_para']['inv_object'] = _resolve_inv_object(self.params_all['inv_para'], default="vs")
-        self.params_inv = dict(self.params_all['inv_para'])
-        self.params_inv.update(
-            {'fmin': self.params_disp['fmin'], 'fmax': self.params_disp['fmax'], 'vmax': self.params_disp['vmax'],
-             'vmin': self.params_disp['vmin'], 'step': self.params['step']})
-        self.params_inv = _prune_inv_params(self.params_inv)
+        if getattr(self, "params_all", None) is None:
+            self.params_all = {}
+        params_disp = getattr(self, "params_disp", None) or {}
+        params_cc = getattr(self, "params", None) or {}
+        merged_inv = _ensure_default_inv_params(self.params_all.get('inv_para', {}))
+        merged_inv['inv_object'] = _resolve_inv_object(merged_inv, default="vs")
+        merged_inv.update({
+            'fmin': params_disp.get('fmin', merged_inv.get('fmin', 0.5)),
+            'fmax': params_disp.get('fmax', merged_inv.get('fmax', 25.0)),
+            'vmax': params_disp.get('vmax', merged_inv.get('vmax', 1500.0)),
+            'vmin': params_disp.get('vmin', merged_inv.get('vmin', 100.0)),
+            'step': params_cc.get('step', params_disp.get('step', merged_inv.get('step', 1))),
+        })
+        self.params_inv = _prune_inv_params(merged_inv)
         self.params_all['inv_para'] = dict(self.params_inv)
         self.inv_window = inv_Window(self.params_all['inv_para'], self.disp_temp_all, self.inv_data,
                                      self.params_inv_ud)
