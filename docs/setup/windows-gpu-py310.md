@@ -68,17 +68,49 @@ Alternatively, select `srl-reproducibility` on the GitHub branch menu and
 use **Code > Download ZIP**. Extract it and open PowerShell in the folder
 containing `main.py`.
 
+## Prepare Python 3.10
+
+Choose one of the following:
+
+1. **Standalone Python:** Install the
+   [64-bit Windows build of Python 3.10](https://www.python.org/downloads/release/python-31011/).
+   Open a new PowerShell window and run `py -3.10 --version`. If it reports
+   `Python 3.10.x`, use `.\setup-windows.ps1` from the repository root.
+   To select a specific installation, replace the example path below with
+   the full path to its `python.exe`:
+
+   ```powershell
+   .\setup-windows.ps1 -Python 'C:\Path\To\Python310\python.exe'
+   ```
+
+2. **Conda as the Python provider:** From the repository root, create a new
+   Python 3.10 environment and pass its interpreter to the Windows installer:
+
+   ```powershell
+   conda create -n dispy-python310 python=3.10 -y
+   $python310 = conda run -n dispy-python310 python -c "import sys; print(sys.executable)" |
+       Where-Object { $_.Trim() } | Select-Object -First 1
+   $python310 = $python310.Trim()
+   & $python310 --version
+   .\setup-windows.ps1 -Python $python310
+   ```
+
+   Use an unused Conda environment name. This Conda environment supplies
+   Python only; the installer installs DISpy into the project's `.venv`.
+
 ## Install and verify
 
-From that directory, with 64-bit CPython 3.10 available in PowerShell:
+Run the installation command from the previous section. Once it prints
+`Setup passed`, start DISpy from PowerShell:
 
 ```powershell
-.\setup-windows.ps1
 .\.venv\Scripts\python.exe main.py
 ```
 
-If the installer cannot find the right Python, pass its executable with
-`-Python 'C:/path/to/python.exe'`. The script checks the GPU and Toolkit,
+In PyCharm, open the repository folder, add `.venv\Scripts\python.exe` as
+an existing project interpreter, and run the root `main.py`.
+
+The script checks the GPU and Toolkit,
 installs dependencies into a new environment, checks CUDA execution in
 PyTorch and device transfers in CuPy, and runs regression tests. It does
 not install or change system drivers or the Toolkit. The first installation
