@@ -173,23 +173,38 @@ QT_QPA_PLATFORM=offscreen python tools/manual_tests/run_hefei_public_15min.py
 
 If you connect over SSH and need the GUI window, use X11 forwarding (`ssh -X`) or `xvfb-run -a python main.py`.
 
-### 3. Run the paper's Hefei example
+### 3. Reproducible Hefei Workflows (3 Tracks)
 
-Download [`DISpy_DAS_20220325_0000_0015.h5`](https://data.mendeley.com/public-files/datasets/6stx9wytt9/files/4a3e1d91-4ffc-4262-bf8e-7273b735eb5a/file_downloaded)
-from Mendeley Data v1 and put it in `data/` at the repository root.
-The root [`example.yaml`](example.yaml) is ready to use without editing.
+Reference dataset: [Mendeley Data (`doi:10.17632/6stx9wytt9.1`)](https://doi.org/10.17632/6stx9wytt9.1)  
+Release assets (`unet1.pth`, precomputed `DISpy_NCF_28x121x3000.h5`): [GitHub Release `v1.0.0`](https://github.com/shr1998/DISpy-public/releases/tag/v1.0.0)
 
-1. Launch `main.py` from the repository root. Select `example.yaml` with
-   **Browse** if it is not already selected, and click **Paraload**.
-2. Click **Run CC**. To view the resulting gather, enter channel `620` and click **Plot**.
-3. In the dispersion panel, click **Para load**, select **Phaseshift**, and
-   click **Run DISP**. Enter channel `620` in that panel and click **Plot**.
+#### Track 1 — Zero-Download 2D Inversion Demo (~25 s, bundled in repo)
+No external files required. Uses the bundled 24-subarray fundamental-mode picks [`data/demo/hefei_24subarrays_picks.pkl`](data/demo/hefei_24subarrays_picks.pkl) and the Figure 9 inversion presets [`configs/hefei_24subarrays_ls.yaml`](configs/hefei_24subarrays_ls.yaml) / [`configs/hefei_24subarrays_ad.yaml`](configs/hefei_24subarrays_ad.yaml):
 
-This example produces one 240 m gather and its phase-shift dispersion
-image using the paper's processing parameters. It uses the public
-15-minute record, not the full-day data set. For command-line verification
-and expected outputs, see the [Hefei reproduction guide](docs/setup/windows-gpu-py310.md#reproduce-with-public-hefei-data).
-For other recordings, follow the [parameter-file guide](docs/setup/windows-gpu-py310.md#run-from-a-parameter-file).
+```bash
+# CLI end-to-end LS vs AD 2D inversion comparison (generates output/hefei-2d-demo/vs_2d_ls_vs_ad.png):
+python tools/manual_tests/run_hefei_2d_inversion_demo.py
+```
+
+Or in the GUI (`python main.py`): select `configs/hefei_24subarrays_ls.yaml` (or `_ad.yaml`) → click **Paraload** → **disp_load** (choose `data/demo/hefei_24subarrays_picks.pkl` on the first prompt, click **Cancel** on the dispersion-image prompt) → **inv** → **run inversion**.
+
+#### Track 2 — Precomputed 28-Subarray NCF → Dispersion → U-Net Picking → 2D Inversion (~220 MB download)
+1. Download `DISpy_NCF_28x121x3000.h5` (into `data/`) and `unet1.pth` (into `models/`) from [GitHub Release `v1.0.0`](https://github.com/shr1998/DISpy-public/releases/tag/v1.0.0) or [Mendeley Data](https://doi.org/10.17632/6stx9wytt9.1).
+2. Launch `python main.py`, load `configs/hefei_24subarrays_ls.yaml` (**Paraload**), then **cc_load** → `data/DISpy_NCF_28x121x3000.h5` (parameters auto-load from HDF5 metadata) → **Run DISP** (channels `400..670`) → **pick_ML** → **Model Load** (`models/unet1.pth`) → **PICK** → **inv** → **run inversion**.
+
+#### Track 3 — Raw HDF5 Cross-Correlation → Dispersion (84 MB single block or 8 GB full day)
+- **Single 15-min block (84 MB)**: Download [`DISpy_DAS_20220325_0000_0015.h5`](https://data.mendeley.com/public-files/datasets/6stx9wytt9/files/4a3e1d91-4ffc-4262-bf8e-7273b735eb5a/file_downloaded) into `data/`. Root [`example.yaml`](example.yaml) is ready to use without editing:
+  ```bash
+  python tools/manual_tests/run_hefei_public_15min.py
+  ```
+  Or in the GUI: **Paraload** (`example.yaml`) → **Run CC** → **Para load** (Disp Params) → select **Phaseshift** → **Run DISP**.
+- **Full 24-hour 96 files (8 GB)**: Place all 96 `DISpy_DAS_20220325_*.h5` files in `data/full_day_15min/` and select [`configs/hefei_full_day_96files.yaml`](configs/hefei_full_day_96files.yaml) (**Paraload** → **Run CC** → **Run DISP** → **pick_ML** → **inv**).
+
+For custom datasets, see the [Hefei reproduction guide](docs/setup/windows-gpu-py310.md#reproduce-with-public-hefei-data) and [parameter-file guide](docs/setup/windows-gpu-py310.md#run-from-a-parameter-file).
+
+### Windows Path Troubleshooting
+
+- **Non-ASCII / Chinese Windows username (`qt.qpa.plugin: Could not find the Qt platform plugin "windows"`)**: DISpy now automatically detects non-ASCII `PyQt5/Qt5/plugins/platforms` paths at startup and binds an ASCII 8.3 short path or mirrors `platforms/` into `C:\ProgramData\DISpy\qt5_plugins\`. For best performance and to avoid Conda cache issues, creating environments under an ASCII prefix (e.g. `conda env create -p D:\envs\dispy-py310-cu12 -f environment-gpu-cu12.yml`) is still recommended.
 
 ## Features
 
@@ -208,7 +223,8 @@ For other recordings, follow the [parameter-file guide](docs/setup/windows-gpu-p
 dispy/                      GUI, data loading, cross-correlation, dispersion, and inversion
 tests/                      Automated regression tests
 tools/                      Data inspection and reproducibility scripts
-configs/                    Reproducible example configurations
+configs/                    Ready-to-run Hefei presets (96-file full day, 24-subarray LS/AD)
+data/demo/                  Bundled 24-subarray demo dispersion picks (hefei_24subarrays_picks.pkl)
 docs/                       Installation and user guides
 models/                     Automatic-picking model instructions and local weights
 packaging/windows/          Windows executable build spec and PyInstaller hook

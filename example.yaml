@@ -52,26 +52,31 @@ disp:
 inv_para:
   lr: 0.14
   optimizer: Adam
-  es: 1e-08
-  step_size: 20
+  es: 1.0e-07
+  step_size: 4
+  mc_rounds: 6
   gamma: 0.82
-  iter_max: 100.0
+  iter_max: 150
   inv_object: vs
-  max_mode: 3
+  max_mode: 1
   vsrange:       # dimensionless multipliers for the initial Vs
-  - 0.9
-  - 1.2
-  inittal_method: Brocher
+  - 0.65
+  - 1.55
+  inittal_method: NearSurface
   init_model_depth: 60.0  # m, total initial model depth (not layer thickness)
-  model_num: 100
+  model_num: 64
   retry_bad_channel: true
   retry_nstart_factor: 1.8     # ratio
   retry_vsrange_expand: 0.18  # fractional expansion
   retry_thickness_expand: 0.12  # fractional expansion
+  disp_resample_mode: logf
+  disp_resample_points: 24
+  inv_profile_smooth: 1
   ls: true
+  ls_workers: 4
   device: cuda
-  fmin: 0.01     # Hz
-  fmax: 8        # Hz
-  vmax: 1000     # m/s, phase-velocity limit
-  vmin: 100      # m/s, phase-velocity limit
-  step: 20       # channels between source positions
+  fmin: 2.0      # Hz
+  fmax: 40.0     # Hz
+  vmax: 800.0    # m/s, phase-velocity limit
+  vmin: 150.0    # m/s, phase-velocity limit
+  step: 10       # channels between source positions

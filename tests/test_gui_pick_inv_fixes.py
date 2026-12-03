@@ -735,6 +735,30 @@ class TestGuiPickAndInvFixes(unittest.TestCase):
         self.assertTrue(np.all(np.isfinite(best["model"])))
         self.assertTrue(np.isfinite(best["loss"]))
 
+    def test_ensure_windows_qt_plugin_path_mirrors_non_ascii_dir(self):
+        import tempfile
+        from dispy.main import _ensure_windows_qt_plugin_path
+
+        if sys.platform != "win32":
+            self.skipTest("Windows-specific Qt plugin path helper")
+
+        with tempfile.TemporaryDirectory() as tmpd:
+            non_ascii_platforms = Path(tmpd) / "测试路径" / "PyQt5" / "Qt5" / "plugins" / "platforms"
+            non_ascii_platforms.mkdir(parents=True, exist_ok=True)
+            (non_ascii_platforms / "qwindows.dll").write_bytes(b"stub-qwindows")
+            (non_ascii_platforms / "qminimal.dll").write_bytes(b"stub-qminimal")
+            ascii_cache = Path(tmpd) / "ascii_cache"
+
+            with patch.dict(os.environ, {"QT_QPA_PLATFORM": "", "QT_QPA_PLATFORM_PLUGIN_PATH": ""}, clear=False):
+                resolved = _ensure_windows_qt_plugin_path(
+                    search_roots=[str(non_ascii_platforms)],
+                    ascii_cache_roots=[str(ascii_cache)],
+                )
+                self.assertIsNotNone(resolved)
+                self.assertTrue(str(resolved).isascii())
+                self.assertTrue((Path(resolved) / "qwindows.dll").is_file())
+                self.assertEqual(os.environ.get("QT_QPA_PLATFORM_PLUGIN_PATH"), resolved)
+
 
 if __name__ == "__main__":
     unittest.main()

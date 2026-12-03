@@ -47,6 +47,9 @@ tmp/
 *.dat
 models/*
 !models/README.md
+!data/
+!data/demo/
+!data/demo/*.pkl
 
 # Local licenses and keys
 *.lic

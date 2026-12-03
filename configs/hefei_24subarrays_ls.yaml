@@ -1,0 +1,80 @@
+# Hefei 24-subarray 2D LS inversion preset (matching Figure 9 protocol).
+# Works directly with:
+#   - Bundled picks: ./data/demo/hefei_24subarrays_picks.pkl
+#   - Precomputed 28-subarray NCF (GitHub Release v1.0.0 / Mendeley): ./data/DISpy_NCF_28x121x3000.h5
+cc:
+  datatype: H5
+  data_path: ./data/DISpy_DAS_20220325_0000_0015.h5
+  files_jug: single
+  shape: DISpy_DAS_20220325_*.h5
+  cc_len: 30
+  time_len: 900
+  c_range: 120
+  dr: 2.0
+  step: 10
+  outputdir: ./output/hefei-24subarrays-ls
+  example_path: ./data/DISpy_DAS_20220325_0000_0015.h5
+  time_step: 30
+  smooth_N: 10
+  freqmin: 2.0
+  freqmax: 40.0
+  b_ch: 400
+  e_ch: 801
+  freq_norm: rma
+  substack: true
+  meta_flag: false
+  meta_file: ""
+  samplerate: 100
+  samplerate_in_use: 100
+  whole_array: false
+  files_num: 1
+  time_range: 15
+  STA: false
+
+disp:
+  range: [0, 280]
+  fmin: 2.0
+  fmax: 40.0
+  vmax: 800.0
+  vmin: 150.0
+  dv: 5.0
+  df: 0.1
+  dt: 0.01
+  cc_len: 30
+  time_range: 15
+  save_path: false
+  dr: 2.0
+  Part: causal
+  c_range: 120
+  method: Phaseshift
+  step: 10
+
+inv_para:
+  lr: 0.14
+  optimizer: Adam
+  es: 1.0e-07
+  step_size: 4
+  mc_rounds: 6
+  gamma: 0.82
+  iter_max: 150
+  inv_object: vs
+  max_mode: 1
+  vsrange: [0.65, 1.55]
+  inittal_method: NearSurface
+  init_model_depth: 60.0
+  model_num: 64
+  retry_bad_channel: true
+  retry_nstart_factor: 1.8
+  retry_vsrange_expand: 0.18
+  retry_thickness_expand: 0.12
+  disp_resample_mode: logf
+  disp_resample_points: 24
+  inv_profile_smooth: 1
+  ls: true
+  ls_workers: 4
+  device: cuda
+  fmin: 2.0
+  fmax: 40.0
+  vmax: 800.0
+  vmin: 150.0
+  step: 10
