@@ -565,6 +565,102 @@ class TestGuiPickAndInvFixes(unittest.TestCase):
         finally:
             win_zero.close()
 
+    def test_ls_max_mode_1_selects_fundamental_not_mode_1(self):
+        from dispy.main import InteractiveprocessPlot
+        from dispy.utillis_new_gpu import split_dispersion_modes_2xn
+
+        # Fundamental: 3-12 Hz, 520->268 m/s (higher global median ~ 394 m/s)
+        # Mode 1:      8-20 Hz, 460->280 m/s (lower global median ~ 370 m/s, strictly higher v(f) on [8, 12] Hz)
+        f_grid = np.linspace(2.0, 20.0, 128)
+        f0_same = f_grid[(f_grid >= 3.0) & (f_grid <= 12.0)]
+        v0_same = 520.0 - 28.0 * (f0_same - 3.0)
+        f1_same = f_grid[(f_grid >= 8.0) & (f_grid <= 20.0)]
+        v1_same = 460.0 - 15.0 * (f1_same - 8.0)
+        target_same = np.vstack((np.concatenate((v0_same, v1_same)), np.concatenate((f0_same, f1_same))))
+
+        split_same_all = split_dispersion_modes_2xn(target_same, max_modes=None)
+        split_same_one = split_dispersion_modes_2xn(target_same, max_modes=1)
+        self.assertEqual(len(split_same_all), 2)
+        self.assertEqual(len(split_same_one), 1)
+        self.assertLess(float(np.min(split_same_one[0][1])), 4.0)
+        self.assertLessEqual(float(np.max(split_same_one[0][1])), 12.5)
+
+        # Interleaved-grid frequencies (zero exact shared frequencies in overlap)
+        f0_inter = np.linspace(3.0, 12.0, 20)
+        v0_inter = 520.0 - 28.0 * (f0_inter - 3.0)
+        f1_inter = np.linspace(8.0, 20.0, 25)
+        v1_inter = 460.0 - 15.0 * (f1_inter - 8.0)
+        target_inter = np.vstack((np.concatenate((v0_inter, v1_inter)), np.concatenate((f0_inter, f1_inter))))
+
+        split_inter_all = split_dispersion_modes_2xn(target_inter, max_modes=None)
+        split_inter_one = split_dispersion_modes_2xn(target_inter, max_modes=1)
+        self.assertEqual(len(split_inter_all), 2)
+        self.assertEqual(len(split_inter_one), 1)
+        self.assertLess(float(np.min(split_inter_one[0][1])), 4.0)
+        self.assertLessEqual(float(np.max(split_inter_one[0][1])), 12.5)
+
+        # Sparse steep single-mode curve must stay intact as 1 mode
+        f_sparse = np.array([2.0, 3.0, 4.5, 6.0, 8.0, 11.0, 15.0, 20.0])
+        v_sparse = np.array([720.0, 560.0, 440.0, 350.0, 290.0, 240.0, 210.0, 195.0])
+        split_sparse = split_dispersion_modes_2xn(np.vstack((v_sparse, f_sparse)), max_modes=None)
+        self.assertEqual(len(split_sparse), 1)
+        self.assertEqual(split_sparse[0].shape[1], len(f_sparse))
+
+        # Disjoint 2-mode curve (e.g. gap between low-f fundamental and high-f higher mode)
+        fd0 = np.linspace(7.2, 8.9, 13)
+        vd0 = np.linspace(229.0, 166.0, 13)
+        fd1 = np.linspace(13.2, 14.4, 10)
+        vd1 = np.linspace(657.0, 576.0, 10)
+        split_disjoint = split_dispersion_modes_2xn(
+            np.vstack((np.concatenate((vd0, vd1)), np.concatenate((fd0, fd1)))),
+            max_modes=1,
+        )
+        self.assertEqual(len(split_disjoint), 1)
+        self.assertLess(float(np.mean(split_disjoint[0][0])), 250.0)
+        self.assertLess(float(np.max(split_disjoint[0][1])), 10.0)
+
+        # run_inv with ls=True, max_mode=1 passes Fundamental (not Mode 1) to invert_surf96_adaptive_mc
+        captured = {}
+
+        def _fake_invert(initial_model, nd, period_dict, obs_dict, *args, **kwargs):
+            captured["periods"] = {k: np.asarray(v, dtype=float) for k, v in period_dict.items()}
+            captured["obs"] = {k: np.asarray(v, dtype=float) for k, v in obs_dict.items()}
+            return {"loss": 0.0, "model": np.asarray(initial_model, dtype=float), "thickness": None}
+
+        params_obj = type("Params", (), _ensure_default_inv_params({"ls": True, "max_mode": 1, "disp_resample_points": 16}))()
+        layer_defs = [{"d": (0.01, 0.01), "vs": (0.25, 0.25), "density": (1.8, 1.8)} for _ in range(4)]
+        worker = run_inv(0, params_obj, target_inter, layer_defs)
+        with patch("dispy.main.invert_surf96_adaptive_mc", side_effect=_fake_invert), patch("dispy.main._warmup_surf96_safe"):
+            worker.run()
+        self.assertEqual(list(captured["obs"].keys()), [0])
+        inv_freqs = 1.0 / captured["periods"][0]
+        self.assertLess(float(np.min(inv_freqs)), 4.0)
+        self.assertLessEqual(float(np.max(inv_freqs)), 12.5)
+
+        # InteractiveprocessPlot shows active Obs M0 and gray Obs (excluded) for max_mode=1,
+        # and inv_Window cache key changes when max_mode changes.
+        pro_plot = InteractiveprocessPlot()
+        t_eval = np.sort(1.0 / np.linspace(3.0, 20.0, 20))
+        c_one_mode = np.full((1, len(t_eval)), 0.35, dtype=float)
+        pro_plot.plot(c_one_mode, t_eval, 0, target_inter, 400, c_one_mode, t_eval)
+        legend = pro_plot.figure.axes[0].get_legend()
+        self.assertIsNotNone(legend)
+        legend_labels = [txt.get_text() for txt in legend.get_texts()]
+        self.assertIn("Obs M0", legend_labels)
+        self.assertIn("Obs (excluded)", legend_labels)
+
+        disp_curve_ui = np.column_stack((np.concatenate((f0_inter, f1_inter)), np.concatenate((v0_inter, v1_inter))))
+        inv_win = inv_Window(_ensure_default_inv_params({"ls": True, "max_mode": 3}), {"400": disp_curve_ui}, lambda _m: None, lambda _p: None)
+        try:
+            inv_win.data2 = np.array([0.25, 0.35, 0.50, 0.70])
+            inv_win.plot_loc = target_inter
+            k_m3 = inv_win._get_process_plot_cache_key(ls_mode=True)
+            inv_win.params["max_mode"] = 1
+            k_m1 = inv_win._get_process_plot_cache_key(ls_mode=True)
+            self.assertNotEqual(k_m3, k_m1)
+        finally:
+            inv_win.close()
+
 
 if __name__ == "__main__":
     unittest.main()

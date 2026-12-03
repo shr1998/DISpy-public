@@ -63,6 +63,7 @@ from .dispersion_centerline import (
     combine_centerlines,
     extract_dispersion_centerlines,
     order_centerlines_by_min_frequency,
+    order_centerlines_by_mode,
 )
 from .dispersion_params import CC_DATA_PARAMETER_KEYS, resolve_dispersion_params
 from .h5_auto import migrate_cc_channel_params, resolve_h5_config_paths, resolve_h5_files
@@ -648,21 +649,42 @@ class InteractiveprocessPlot(_ResponsivePlotMixin, QWidget):
         plot_loc_arr = np.asarray(plot_loc, dtype=float)
         plotted_mode_points = False
         if plot_loc_arr.ndim == 2 and plot_loc_arr.shape[0] == 2 and plot_loc_arr.shape[1] > 0:
-            max_modes_hint = int(len(c_all)) if c_all.ndim > 1 else None
-            mode_targets = split_dispersion_modes_2xn(plot_loc_arr, max_modes=max_modes_hint)
-            if len(mode_targets) > 1:
-                for mode_id, mode_pts in mode_targets.items():
-                    ax.scatter(
-                        mode_pts[1],
-                        mode_pts[0],
-                        s=14,
-                        color=mode_colors[int(mode_id) % len(mode_colors)],
-                        marker=mode_markers[int(mode_id) % len(mode_markers)],
-                        edgecolors='white',
-                        linewidths=0.3,
-                        zorder=3,
-                        label=f"Obs M{int(mode_id)}",
-                    )
+            all_mode_targets = split_dispersion_modes_2xn(plot_loc_arr, max_modes=None)
+            if len(all_mode_targets) > 1:
+                if (not AT) and c_all.ndim > 1:
+                    active_limit = int(len(c_all))
+                elif draw_mode_lines and c_all.ndim > 1:
+                    active_limit = int(len(c_all))
+                else:
+                    active_limit = None
+                added_excluded_label = False
+                for mode_id, mode_pts in sorted(all_mode_targets.items()):
+                    mid = int(mode_id)
+                    if active_limit is None or mid < active_limit:
+                        ax.scatter(
+                            mode_pts[1],
+                            mode_pts[0],
+                            s=14,
+                            color=mode_colors[mid % len(mode_colors)],
+                            marker=mode_markers[mid % len(mode_markers)],
+                            edgecolors='white',
+                            linewidths=0.3,
+                            zorder=3,
+                            label=f"Obs M{mid}",
+                        )
+                    else:
+                        excl_label = None if added_excluded_label else "Obs (excluded)"
+                        added_excluded_label = True
+                        ax.scatter(
+                            mode_pts[1],
+                            mode_pts[0],
+                            s=10,
+                            color="#9e9e9e",
+                            marker=mode_markers[mid % len(mode_markers)],
+                            alpha=0.45,
+                            zorder=2,
+                            label=excl_label,
+                        )
                 plotted_mode_points = True
         if not plotted_mode_points:
             ax.scatter(plot_loc[1], plot_loc[0], s=10, color='red', label="Obs")
@@ -2364,7 +2386,7 @@ class InteractiveDispPlot(_ResponsivePlotMixin, QWidget):
                 ("Mode 3", "#00e5ff"),
                 ("Mode 4", "#ff9100"),
             ]
-            curve_order = order_centerlines_by_min_frequency(valid_curves)
+            curve_order = order_centerlines_by_mode(valid_curves)
             handles = []
             mode_point_chunks = []
             mode_color_chunks = []
@@ -2762,7 +2784,10 @@ class inv_Window(QMainWindow, inv_w):
         data_sig = self._cache_digest(self.data2) if hasattr(self, "data2") else "no-data"
         d_sig = self._cache_digest(self.d) if hasattr(self, "d") else "no-d"
         loc_sig = self._cache_digest(self.plot_loc) if hasattr(self, "plot_loc") else "no-loc"
-        return (bool(ls_mode), int(self.pic_num), data_sig, d_sig, loc_sig)
+        params = getattr(self, "params", None) or {}
+        max_mode = int(params.get("max_mode", 3))
+        init_method = str(params.get("inittal_method", "Brocher"))
+        return (bool(ls_mode), int(self.pic_num), max_mode, init_method, data_sig, d_sig, loc_sig)
 
     def _remember_process_plot_cache(self, key, payload):
         self.process_plot_cache[key] = payload

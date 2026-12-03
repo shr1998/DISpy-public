@@ -33,6 +33,8 @@ except ImportError:
 from numba import njit, prange
 import numba as nb
 import numpy as np
+
+from .dispersion_centerline import order_centerlines_by_mode
 import h5py
 from obspy import Trace, Stream
 from obspy.geodetics import gps2dist_azimuth
@@ -570,20 +572,22 @@ def split_dispersion_modes_2xn(
     if sparse_point_count <= max(6, 2 * int(min_points_per_mode)):
         return _single_mode_result(vel[uniq_idx], freq[uniq_idx])
 
-    if freq_counts.size > 0:
-        multi_pick_ratio = float(np.mean(freq_counts > 1))
-        if int(np.max(freq_counts)) <= 1 or multi_pick_ratio <= 0.12:
-            return _single_mode_result(vel[uniq_idx], freq[uniq_idx])
-
     order = np.lexsort((vel, freq))
     vel = vel[order]
     freq = freq[order]
 
     rounded_freq = np.round(freq, decimals=6)
-    uniq_freq = np.unique(rounded_freq)
+    uniq_freq, uniq_idx = np.unique(rounded_freq, return_index=True)
+    _, freq_counts = np.unique(rounded_freq, return_counts=True)
+    pos_jump_thresh = max(2.0 * float(tol), 60.0)
+    has_pos_jump = bool(len(vel) >= 2 and np.any(np.diff(vel) > pos_jump_thresh))
+    if freq_counts.size > 0:
+        multi_pick_ratio = float(np.mean(freq_counts > 1))
+        if (int(np.max(freq_counts)) <= 1 or multi_pick_ratio <= 0.12) and (not has_pos_jump):
+            return _single_mode_result(vel[uniq_idx], freq[uniq_idx])
+
     freq_spacing = np.diff(uniq_freq)
     base_df = float(np.median(np.abs(freq_spacing))) if freq_spacing.size > 0 else 1.0
-    max_skip_steps = 1
 
     def _branch_predict(branch, f_now):
         pts = branch["points"]
@@ -606,6 +610,17 @@ def split_dispersion_modes_2xn(
             return 0.0
         return float(np.median(np.abs(np.diff(vals))))
 
+    def _branch_df(branch):
+        pts = branch["points"]
+        if len(pts) < 2:
+            return base_df
+        fs = np.asarray([p[1] for p in pts[-4:]], dtype=float)
+        diffs = np.diff(fs)
+        pos_diffs = diffs[diffs > 1.0e-8]
+        if pos_diffs.size == 0:
+            return base_df
+        return float(np.median(pos_diffs))
+
     branches = []
     for f in uniq_freq:
         idx = np.where(rounded_freq == f)[0]
@@ -622,28 +637,28 @@ def split_dispersion_modes_2xn(
                 if branch["matched"] or branch.get("closed", False):
                     continue
 
-                missed = int(branch.get("missed", 0))
-                if missed > max_skip_steps:
+                ref_df = max(base_df, _branch_df(branch), 1.0e-8)
+                freq_gap = abs(float(f) - float(branch["last_f"]))
+                allowed_gap = max(3.5 * ref_df, 4.5 * max(base_df, 1.0e-8))
+                if freq_gap > allowed_gap:
                     continue
 
                 pred_v = _branch_predict(branch, f)
                 last_gap = abs(float(v) - float(branch["last_v"]))
                 pred_gap = abs(float(v) - pred_v)
                 local_scale = _branch_scale(branch)
+                gap_steps = max(0.0, freq_gap / ref_df - 1.0)
                 adaptive_tol = max(
                     float(tol),
                     1.4 * local_scale,
                     0.04 * max(abs(pred_v), abs(float(v)), 1.0),
                 )
-                adaptive_tol *= (1.0 + 0.25 * missed)
+                adaptive_tol *= (1.0 + 0.25 * min(gap_steps, 4.0))
 
-                freq_gap = abs(float(f) - float(branch["last_f"]))
-                if freq_gap > (missed + 1.2) * max(base_df, 1.0e-8) * 1.8:
-                    continue
                 if pred_gap > adaptive_tol and last_gap > adaptive_tol:
                     continue
 
-                score = pred_gap + 0.30 * last_gap + 0.12 * missed * adaptive_tol
+                score = pred_gap + 0.30 * last_gap + 0.12 * gap_steps * adaptive_tol
                 if best_score is None or score < best_score:
                     best_score = score
                     best_branch = branch
@@ -668,7 +683,9 @@ def split_dispersion_modes_2xn(
             if branch["matched"]:
                 continue
             branch["missed"] = int(branch.get("missed", 0)) + 1
-            if branch["missed"] > max_skip_steps:
+            ref_df = max(base_df, _branch_df(branch), 1.0e-8)
+            allowed_gap = max(3.5 * ref_df, 4.5 * max(base_df, 1.0e-8))
+            if (float(f) - float(branch["last_f"])) > allowed_gap:
                 branch["closed"] = True
 
     kept = []
@@ -681,7 +698,9 @@ def split_dispersion_modes_2xn(
         pts = pts[order_i]
         kept.append(pts)
 
-    kept.sort(key=lambda pts: float(np.median(pts[:, 0])))
+    if len(kept) > 1:
+        phys_order = order_centerlines_by_mode([pts[:, [1, 0]] for pts in kept])
+        kept = [kept[idx] for idx in phys_order]
     if max_modes is not None:
         kept = kept[:max(1, int(max_modes))]
 
