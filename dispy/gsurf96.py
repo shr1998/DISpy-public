@@ -809,16 +809,19 @@ def getsol(t1, c1, clow, dc, cm, betmx, ifirst, del1st, d, a, b, rho, ifunc, llw
         else:
             omega = twopi / t1
             del2 = dltar(omega / c2, omega, d, a, b, rho, ifunc, llw)
+            if not np.isfinite(del2):
+                iret = True
+                break
 
             if np.sign(del1) != np.sign(del2):
                 c1 = nevill(t1, c1, c2, del1, del2, d, a, b, rho, ifunc, llw)
-                iret = c1 > betmx
+                iret = (c1 > betmx) or (not np.isfinite(c1))
                 break
 
             c1 = c2
             del1 = del2
 
-            if (c1 < cm) or (c1 >= betmx + dc):
+            if (c1 < cm) or (c1 >= betmx + dc) or (not np.isfinite(c1)):
                 iret = True
                 break
 
