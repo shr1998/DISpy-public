@@ -202,6 +202,20 @@ Or in the GUI (`python main.py`): select `configs/hefei_24subarrays_ls.yaml` (or
 
 For custom datasets, see the [Hefei reproduction guide](docs/setup/windows-gpu-py310.md#reproduce-with-public-hefei-data) and [parameter-file guide](docs/setup/windows-gpu-py310.md#run-from-a-parameter-file).
 
+### 4. Computational Benchmarks
+
+Portable stage-workflow (Figure 10 protocol) and channel-scalability benchmark scripts are provided under [`tools/benchmarks/`](tools/benchmarks/README.md):
+
+```bash
+# Quick zero-download 5-stage benchmark (synthetic data, GPU with automatic CPU fallback):
+python tools/benchmarks/run_stage_workflow_benchmark.py --synthetic --channels 64 --duration-s 90 --max-offset 20 --shots 4
+
+# Channel scalability & bounded VRAM benchmark calling dispy.utillis_new_gpu.corrs_cor:
+python tools/benchmarks/run_channel_scalability_benchmark.py --synthetic --channels 64 128 256 --duration-s 180
+```
+
+See [`tools/benchmarks/README.md`](tools/benchmarks/README.md) for running both benchmarks on the public Mendeley Data v1 Hefei HDF5 file.
+
 ### Windows Path Troubleshooting
 
 - **Non-ASCII / Chinese Windows username (`qt.qpa.plugin: Could not find the Qt platform plugin "windows"`)**: DISpy now automatically detects non-ASCII `PyQt5/Qt5/plugins/platforms` paths at startup and binds an ASCII 8.3 short path or mirrors `platforms/` into `C:\ProgramData\DISpy\qt5_plugins\`. For best performance and to avoid Conda cache issues, creating environments under an ASCII prefix (e.g. `conda env create -p D:\envs\dispy-py310-cu12 -f environment-gpu-cu12.yml`) is still recommended.
@@ -222,7 +236,7 @@ For custom datasets, see the [Hefei reproduction guide](docs/setup/windows-gpu-p
 ```text
 dispy/                      GUI, data loading, cross-correlation, dispersion, and inversion
 tests/                      Automated regression tests
-tools/                      Data inspection and reproducibility scripts
+tools/                      Data inspection, reproducibility, and benchmark scripts
 configs/                    Ready-to-run Hefei presets (96-file full day, 24-subarray LS/AD)
 data/demo/                  Bundled 24-subarray demo dispersion picks (hefei_24subarrays_picks.pkl)
 docs/                       Installation and user guides
