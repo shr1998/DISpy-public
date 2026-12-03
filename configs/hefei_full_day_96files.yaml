@@ -1,0 +1,78 @@
+# Hefei full-day field reproduction: 25 March 2022, 00:00-24:00 UTC (96 x 15-min files, Mendeley Data v1).
+# Place the 96 downloaded DISpy_DAS_20220325_*.h5 files inside ./data/full_day_15min/.
+cc:
+  datatype: H5
+  data_path: ./data/full_day_15min
+  files_jug: mul
+  shape: DISpy_DAS_20220325_*.h5
+  cc_len: 30              # s per correlation window
+  time_len: 900           # s per input file
+  c_range: 120            # channel intervals (240 m aperture at dr=2 m)
+  dr: 2.0                 # m between channels
+  step: 10                # channels between source positions (20 m)
+  outputdir: ./output/hefei-full-day
+  example_path: ./data/full_day_15min/DISpy_DAS_20220325_0000_0015.h5
+  time_step: 30           # s between correlation windows
+  smooth_N: 10            # FFT bins for spectral smoothing
+  freqmin: 2.0            # Hz
+  freqmax: 40.0           # Hz
+  b_ch: 400               # first channel
+  e_ch: 801               # exclusive stop (401 channels -> 28 source positions: 400..670)
+  freq_norm: rma
+  substack: true
+  meta_flag: false
+  meta_file: ""
+  samplerate: 100         # Hz, input waveform rate
+  samplerate_in_use: 100  # Hz, processing rate
+  whole_array: false
+  files_num: 96
+  time_range: 15          # s, one-sided lag
+  STA: false
+
+disp:
+  range: [0, 280]
+  fmin: 2.0               # Hz
+  fmax: 40.0              # Hz
+  vmax: 800.0             # m/s, phase velocity
+  vmin: 150.0             # m/s, phase velocity
+  dv: 5.0                 # m/s, velocity increment
+  df: 0.1                 # Hz, frequency increment
+  dt: 0.01                # s, sample interval
+  cc_len: 30              # s, correlation window length
+  time_range: 15          # s, one-sided lag
+  save_path: false
+  dr: 2.0                 # m between channels
+  Part: causal
+  c_range: 120            # channel intervals
+  method: Phaseshift
+  step: 10                # channels between source positions
+
+inv_para:
+  lr: 0.14
+  optimizer: Adam
+  es: 1.0e-07
+  step_size: 4
+  mc_rounds: 6
+  gamma: 0.82
+  iter_max: 150
+  inv_object: vs
+  max_mode: 1
+  vsrange: [0.65, 1.55]
+  inittal_method: NearSurface
+  init_model_depth: 60.0
+  model_num: 64
+  retry_bad_channel: true
+  retry_nstart_factor: 1.8
+  retry_vsrange_expand: 0.18
+  retry_thickness_expand: 0.12
+  disp_resample_mode: logf
+  disp_resample_points: 24
+  inv_profile_smooth: 1
+  ls: true
+  ls_workers: 4
+  device: cuda
+  fmin: 2.0
+  fmax: 40.0
+  vmax: 800.0
+  vmin: 150.0
+  step: 10

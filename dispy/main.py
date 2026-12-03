@@ -1,10 +1,83 @@
-import os.path
-import time
-import warnings
-import sys
-import traceback
+import ctypes
 import hashlib
+import os
+import os.path
 import re
+import shutil
+import sys
+import time
+import traceback
+import warnings
+
+
+def _ensure_windows_qt_plugin_path(search_roots=None, ascii_cache_roots=None):
+    """Ensure Qt5 platform plugin lookup uses an ASCII-only directory on Windows."""
+    if sys.platform != "win32":
+        return None
+    if os.environ.get("QT_QPA_PLATFORM", "").strip().lower() in {"offscreen", "minimal"}:
+        return None
+    existing = os.environ.get("QT_QPA_PLATFORM_PLUGIN_PATH", "").strip()
+    if existing:
+        return existing
+
+    try:
+        candidates = list(search_roots) if search_roots is not None else [
+            os.path.join(sys.prefix, "Lib", "site-packages", "PyQt5", "Qt5", "plugins", "platforms"),
+            os.path.join(sys.prefix, "Library", "plugins", "platforms"),
+        ]
+        platforms_dir = None
+        for cand in candidates:
+            if cand and os.path.isfile(os.path.join(cand, "qwindows.dll")):
+                platforms_dir = os.path.abspath(cand)
+                break
+        if not platforms_dir:
+            return None
+        if platforms_dir.isascii():
+            return platforms_dir
+
+        if search_roots is None:
+            try:
+                buf_len = ctypes.windll.kernel32.GetShortPathNameW(platforms_dir, None, 0)
+                if buf_len > 0:
+                    buf = ctypes.create_unicode_buffer(buf_len)
+                    if ctypes.windll.kernel32.GetShortPathNameW(platforms_dir, buf, buf_len) > 0:
+                        short_path = buf.value
+                        if short_path and short_path.isascii() and os.path.isfile(
+                            os.path.join(short_path, "qwindows.dll")
+                        ):
+                            os.environ["QT_QPA_PLATFORM_PLUGIN_PATH"] = short_path
+                            return short_path
+            except Exception:
+                pass
+
+        digest = hashlib.sha256(platforms_dir.encode("utf-8", errors="ignore")).hexdigest()[:8]
+        cache_bases = list(ascii_cache_roots) if ascii_cache_roots is not None else [
+            os.path.join(os.environ.get("ProgramData") or r"C:\ProgramData", "DISpy", "qt5_plugins"),
+            r"C:\DISpy_qt5_plugins",
+        ]
+        for base in cache_bases:
+            if not base:
+                continue
+            base_abs = os.path.abspath(base)
+            if not base_abs.isascii():
+                continue
+            target_dir = os.path.join(base_abs, digest, "platforms")
+            try:
+                if not os.path.isfile(os.path.join(target_dir, "qwindows.dll")):
+                    os.makedirs(os.path.dirname(target_dir), exist_ok=True)
+                    shutil.copytree(platforms_dir, target_dir, dirs_exist_ok=True)
+                if os.path.isfile(os.path.join(target_dir, "qwindows.dll")):
+                    os.environ["QT_QPA_PLATFORM_PLUGIN_PATH"] = target_dir
+                    return target_dir
+            except Exception:
+                continue
+    except Exception:
+        return None
+    return None
+
+
+_ensure_windows_qt_plugin_path()
+
 import matplotlib
 os.environ.setdefault("QT_API", "pyqt5")
 if "matplotlib.pyplot" not in sys.modules:
