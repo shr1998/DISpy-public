@@ -94,14 +94,18 @@ def extract_dispersion_centerlines(
 
     fmin, fmax, vmin, vmax = np.asarray(extent, dtype=float)
     height, width = probability.shape
+    step = max(1, int(sample_step))
     curves = []
     for curve_px in curves_px:
-        curve_px = curve_px[::max(1, int(sample_step))]
+        if step > 1:
+            aligned = curve_px[(np.round(curve_px[:, 0]).astype(int) % step) == 0]
+            curve_px = aligned if len(aligned) >= 2 else curve_px[::step]
         frequency = fmin + curve_px[:, 0] * (fmax - fmin) / max(width - 1, 1)
         velocity = vmin + curve_px[:, 1] * (vmax - vmin) / max(height - 1, 1)
         curves.append(np.column_stack((frequency, velocity)))
 
-    curves.sort(key=lambda curve: float(np.nanmedian(curve[:, 1])))
+    order = order_centerlines_by_mode(curves)
+    curves = [curves[idx] for idx in order]
     return curves, accepted_mask
 
 
@@ -110,6 +114,94 @@ def combine_centerlines(curves):
     if not valid:
         return np.empty((0, 2), dtype=float)
     return np.vstack(valid)
+
+
+def _dedup_sorted_fv(freq, vel):
+    """Sort a (freq, vel) branch by frequency and average duplicate frequency entries."""
+    freq_arr = np.asarray(freq, dtype=float)
+    vel_arr = np.asarray(vel, dtype=float)
+    order = np.argsort(freq_arr)
+    f_s = freq_arr[order]
+    v_s = vel_arr[order]
+    uniq_f, inv = np.unique(np.round(f_s, decimals=6), return_inverse=True)
+    if uniq_f.size == f_s.size:
+        return f_s, v_s
+    f_mean = np.array([float(np.mean(f_s[inv == i])) for i in range(uniq_f.size)], dtype=float)
+    v_mean = np.array([float(np.mean(v_s[inv == i])) for i in range(uniq_f.size)], dtype=float)
+    return f_mean, v_mean
+
+
+def _compare_curves_physical_fv(curve_a, curve_b):
+    """Compare two finite (N, 2) [freq, vel] curves physically by mode order."""
+    fa, va = _dedup_sorted_fv(curve_a[:, 0], curve_a[:, 1])
+    fb, vb = _dedup_sorted_fv(curve_b[:, 0], curve_b[:, 1])
+    f_lo = max(float(fa[0]), float(fb[0]))
+    f_hi = min(float(fa[-1]), float(fb[-1]))
+    if f_hi > f_lo + 1e-9:
+        cand = np.unique(
+            np.concatenate([
+                fa[(fa >= f_lo) & (fa <= f_hi)],
+                fb[(fb >= f_lo) & (fb <= f_hi)],
+            ])
+        )
+        if cand.size < 3:
+            cand = np.linspace(f_lo, f_hi, 9)
+        va_ov = np.interp(cand, fa, va)
+        vb_ov = np.interp(cand, fb, vb)
+        dv = float(np.median(va_ov - vb_ov))
+        if abs(dv) > 1e-6:
+            return -1 if dv < 0.0 else 1
+    elif abs(f_hi - f_lo) <= 1e-9 and f_hi >= f_lo - 1e-9:
+        va_pt = float(np.interp(f_lo, fa, va))
+        vb_pt = float(np.interp(f_lo, fb, vb))
+        if abs(va_pt - vb_pt) > 1e-6:
+            return -1 if va_pt < vb_pt else 1
+
+    if abs(float(fa[0]) - float(fb[0])) > 1e-6:
+        return -1 if float(fa[0]) < float(fb[0]) else 1
+
+    med_a = float(np.median(va))
+    med_b = float(np.median(vb))
+    if abs(med_a - med_b) > 1e-6:
+        return -1 if med_a < med_b else 1
+    return 0
+
+
+def order_centerlines_by_mode(curves):
+    """Return curve indices ordered physically from fundamental mode upward."""
+    valid = []
+    meta = {}
+    for index, curve in enumerate(curves):
+        array = np.asarray(curve, dtype=float)
+        if array.ndim == 2 and array.shape[1] >= 2 and len(array):
+            mask = np.isfinite(array[:, 0]) & np.isfinite(array[:, 1])
+            pts = array[mask, :2]
+        else:
+            pts = np.empty((0, 2), dtype=float)
+        if len(pts):
+            valid.append((index, pts))
+            meta[index] = (float(np.min(pts[:, 0])), float(np.median(pts[:, 1])))
+        else:
+            meta[index] = (float("inf"), float("inf"))
+
+    n_valid = len(valid)
+    losses = {index: 0 for index, _ in valid}
+    for i in range(n_valid):
+        idx_i, pts_i = valid[i]
+        for j in range(i + 1, n_valid):
+            idx_j, pts_j = valid[j]
+            cmp_res = _compare_curves_physical_fv(pts_i, pts_j)
+            if cmp_res < 0:
+                losses[idx_j] += 1
+            elif cmp_res > 0:
+                losses[idx_i] += 1
+
+    ranked = []
+    for index in range(len(curves)):
+        min_f, med_v = meta[index]
+        loss_count = losses.get(index, n_valid + 1)
+        ranked.append((loss_count, min_f, med_v, index))
+    return [index for _, _, _, index in sorted(ranked)]
 
 
 def order_centerlines_by_min_frequency(curves):

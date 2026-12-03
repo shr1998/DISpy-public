@@ -2,7 +2,11 @@ import unittest
 
 import numpy as np
 
-from dispy.dispersion_centerline import extract_dispersion_centerlines, order_centerlines_by_min_frequency
+from dispy.dispersion_centerline import (
+    extract_dispersion_centerlines,
+    order_centerlines_by_min_frequency,
+    order_centerlines_by_mode,
+)
 
 
 class DispersionCenterlineTests(unittest.TestCase):
@@ -54,6 +58,44 @@ class DispersionCenterlineTests(unittest.TestCase):
             min_width=10,
         )
         self.assertEqual(len(curves), 1)
+
+    def test_order_centerlines_by_mode_prefers_overlap_velocity_over_global_median(self):
+        # Fundamental extends to lower frequencies (higher global median v)
+        f0 = np.linspace(3.0, 12.0, 18)
+        v0 = 520.0 - 28.0 * (f0 - 3.0)  # median ~ 394 m/s
+        # Mode 1 starts higher in frequency (lower global median v, higher v(f) in [8, 12] Hz)
+        f1 = np.linspace(8.0, 20.0, 22)
+        v1 = 460.0 - 15.0 * (f1 - 8.0)  # median ~ 370 m/s
+        order = order_centerlines_by_mode([np.column_stack((f1, v1)), np.column_stack((f0, v0))])
+        self.assertEqual(order, [1, 0])
+
+    def test_extract_centerlines_aligns_sample_step_columns_across_bands(self):
+        height, width = 140, 120
+        rows = np.arange(height)[:, None]
+        cols = np.arange(width)
+        band0_cols = (cols >= 10) & (cols <= 70)
+        band1_cols = (cols >= 31) & (cols <= 105)
+
+        image = np.zeros((height, width), dtype=float)
+        image += np.exp(-0.5 * ((rows - 35.0) / 3.5) ** 2) * band0_cols[None, :]
+        image += np.exp(-0.5 * ((rows - 95.0) / 3.5) ** 2) * band1_cols[None, :]
+
+        curves, _ = extract_dispersion_centerlines(
+            image,
+            extent=(2.0, 22.0, 150.0, 800.0),
+            threshold=0.45,
+            min_area=30,
+            min_width=12,
+            sample_step=2,
+        )
+        self.assertEqual(len(curves), 2)
+        f0 = np.round(curves[0][:, 0], 6)
+        f1 = np.round(curves[1][:, 0], 6)
+        ov_lo = max(float(np.min(f0)), float(np.min(f1)))
+        ov_hi = min(float(np.max(f0)), float(np.max(f1)))
+        f0_ov = f0[(f0 >= ov_lo) & (f0 <= ov_hi)]
+        f1_ov = f1[(f1 >= ov_lo) & (f1 <= ov_hi)]
+        np.testing.assert_allclose(f0_ov, f1_ov, rtol=0, atol=1e-6)
 
 
 if __name__ == "__main__":
