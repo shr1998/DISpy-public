@@ -949,7 +949,9 @@ class InteractiveFreePlot(_ResponsivePlotMixin, QWidget):
         max_p = float(xp.max(power_grid))
         if max_p > 0:
             power_grid = power_grid / max_p
-            power_curve = power_curve / max_p
+        max_curve = float(xp.max(power_curve))
+        if max_curve > 0:
+            power_curve = power_curve / max_curve
 
         if xp is np:
             power_map_np = np.asarray(power_grid, dtype=float)
@@ -1029,11 +1031,14 @@ class InteractiveFreePlot(_ResponsivePlotMixin, QWidget):
 
         if isinstance(params_like, dict):
             step = int(params_like.get("step", 1))
+            b_ch = int(params_like.get("b_ch", 0))
         else:
             step = int(getattr(params_like, "step", 1))
+            b_ch = int(getattr(params_like, "b_ch", 0))
+        vapp_str = f"{abs(peak_v):.0f} m/s" if np.isfinite(peak_v) else "∞"
         ax.set_title(
-            f'Ch {int(pic_num * step)} | '
-            f'Az={peak_theta:.0f}° | Vapp={abs(peak_v):.0f} m/s',
+            f'Ch {b_ch + int(pic_num) * step} | '
+            f'Az={peak_theta:.0f}° | Vapp={vapp_str}',
             fontsize=10,
         )
         cbar = self.figure.colorbar(c, ax=ax, pad=0.02)
@@ -1153,7 +1158,9 @@ class InteractiveFreePlot(_ResponsivePlotMixin, QWidget):
                       self.P[:, int(self.lf / 2):int(self.lf / 2 + self.freq_window)].T, cmap='viridis')
         ax.set_xlabel('Wavenumber')
         ax.set_ylabel('Frequancy(Hz)')
-        ax.set_title(f'Channel {int(pic_num * params["step"])} F-K')
+        b_ch = int(params.get("b_ch", 0)) if isinstance(params, dict) else int(getattr(params, "b_ch", 0))
+        step = int(params.get("step", 1)) if isinstance(params, dict) else int(getattr(params, "step", 1))
+        ax.set_title(f'Channel {b_ch + int(pic_num) * step} F-K')
         self.figure.tight_layout()
         self.canvas.draw()
 
@@ -1183,17 +1190,25 @@ class InteractiveFreePlot(_ResponsivePlotMixin, QWidget):
             rho,
             period=20.0,
             mode=0,
-            rel_step=0.03,
+            rel_step=0.01,
             normalize=True,
     ):
+        _warmup_surf96_safe()
         thickness = np.asarray(thickness, dtype=float).copy()
         vp = np.asarray(vp, dtype=float).copy()
         vs = np.asarray(vs, dtype=float).copy()
         rho = np.asarray(rho, dtype=float).copy()
         nlayer = len(vs)
         kernel = np.zeros(nlayer, dtype=float)
+        c0 = abs(self._phase_velocity_single(period, mode, thickness, vp, vs, rho))
+        c0 = max(float(c0), 1.0e-8)
 
         for i in range(nlayer):
+            if param_name == "thickness" and i == nlayer - 1:
+                # Half-space thickness does not affect dispersion; keep sensitivity identically 0.
+                kernel[i] = 0.0
+                continue
+
             thk_p = thickness.copy()
             vp_p = vp.copy()
             vs_p = vs.copy()
@@ -1204,25 +1219,29 @@ class InteractiveFreePlot(_ResponsivePlotMixin, QWidget):
             rho_m = rho.copy()
 
             if param_name == "thickness":
-                delta = max(abs(thickness[i]) * rel_step, 1.0e-4)
+                delta = max(abs(thickness[i]) * rel_step, 1.0e-5)
                 thk_p[i] = max(thk_p[i] + delta, 1.0e-4)
                 thk_m[i] = max(thk_m[i] - delta, 1.0e-4)
                 delta_eff = thk_p[i] - thk_m[i]
+                m0 = max(float(thickness[i]), 1.0e-4)
             elif param_name == "vp":
                 delta = max(abs(vp[i]) * rel_step, 1.0e-4)
                 vp_p[i] = max(vp_p[i] + delta, 1.0e-4)
                 vp_m[i] = max(vp_m[i] - delta, 1.0e-4)
                 delta_eff = vp_p[i] - vp_m[i]
+                m0 = max(float(vp[i]), 1.0e-4)
             elif param_name == "vs":
                 delta = max(abs(vs[i]) * rel_step, 1.0e-4)
                 vs_p[i] = max(vs_p[i] + delta, 1.0e-4)
                 vs_m[i] = max(vs_m[i] - delta, 1.0e-4)
                 delta_eff = vs_p[i] - vs_m[i]
+                m0 = max(float(vs[i]), 1.0e-4)
             elif param_name == "rho":
                 delta = max(abs(rho[i]) * rel_step, 1.0e-4)
                 rho_p[i] = max(rho_p[i] + delta, 1.0e-4)
                 rho_m[i] = max(rho_m[i] - delta, 1.0e-4)
                 delta_eff = rho_p[i] - rho_m[i]
+                m0 = max(float(rho[i]), 1.0e-4)
             else:
                 raise ValueError(f"Unsupported parameter: {param_name}")
 
@@ -1233,21 +1252,7 @@ class InteractiveFreePlot(_ResponsivePlotMixin, QWidget):
                     kernel[i] = np.nan
                 else:
                     deriv = (c_plus - c_minus) / delta_eff
-                    if normalize:
-                        if param_name == "thickness":
-                            m0 = max(float(thickness[i]), 1.0e-4)
-                        elif param_name == "vp":
-                            m0 = max(float(vp[i]), 1.0e-4)
-                        elif param_name == "vs":
-                            m0 = max(float(vs[i]), 1.0e-4)
-                        elif param_name == "rho":
-                            m0 = max(float(rho[i]), 1.0e-4)
-                        else:
-                            m0 = 1.0
-                        c0 = max(abs(0.5 * (c_plus + c_minus)), 1.0e-8)
-                        kernel[i] = deriv * (m0 / c0)
-                    else:
-                        kernel[i] = deriv
+                    kernel[i] = deriv * (m0 / c0) if normalize else deriv
             except Exception:
                 kernel[i] = np.nan
 
@@ -1263,24 +1268,12 @@ class InteractiveFreePlot(_ResponsivePlotMixin, QWidget):
             rho,
             period=20.0,
             mode=0,
-            rel_step=0.03,
+            rel_step=0.01,
     ):
         """
-        Local srfker96-style kernel interface.
+        Local srfker96-style kernel interface using JIT-compiled Dunkin surf96 forward checks.
         Returns layer-wise normalized kernel dlnc/dlnm.
         """
-        if "disba" not in sys.modules:
-            import numba
-
-            disable_jit = numba.config.DISABLE_JIT
-            numba.config.DISABLE_JIT = 1
-            try:
-                from disba import PhaseSensitivity
-            finally:
-                numba.config.DISABLE_JIT = disable_jit
-        else:
-            from disba import PhaseSensitivity
-
         p = str(param_name).strip().lower()
         alias_map = {
             "d": "thickness",
@@ -1296,41 +1289,44 @@ class InteractiveFreePlot(_ResponsivePlotMixin, QWidget):
             "density": "rho",
         }
         p = alias_map.get(p, p)
-        disba_parameter = {
-            "thickness": "thickness",
-            "vp": "velocity_p",
-            "vs": "velocity_s",
-            "rho": "density",
-        }.get(p)
-        if disba_parameter is None:
+        if p not in {"thickness", "vp", "vs", "rho"}:
             raise ValueError(f"Unsupported sensitivity parameter: {param_name}")
 
         thickness = np.asarray(thickness, dtype=float)
         vp = np.asarray(vp, dtype=float)
         vs = np.asarray(vs, dtype=float)
         rho = np.asarray(rho, dtype=float)
-        calculator = PhaseSensitivity(
+        if not (
+            thickness.ndim == 1
+            and thickness.size > 0
+            and vp.shape == thickness.shape
+            and vs.shape == thickness.shape
+            and rho.shape == thickness.shape
+        ):
+            raise ValueError("Invalid 1D velocity model arrays for sensitivity calculation.")
+        if not (
+            np.all(np.isfinite(thickness))
+            and np.all(np.isfinite(vp))
+            and np.all(np.isfinite(vs))
+            and np.all(np.isfinite(rho))
+            and np.all(thickness > 0.0)
+            and np.all(vs > 0.0)
+            and np.all(vp > 0.0)
+            and np.all(rho > 0.0)
+        ):
+            raise ValueError("Velocity model contains non-positive or non-finite values.")
+
+        return self._finite_difference_kernel(
+            p,
             thickness,
             vp,
             vs,
             rho,
-            algorithm="dunkin",
-            dp=float(rel_step),
-        )
-        result = calculator(
-            float(period),
+            period=float(period),
             mode=int(mode),
-            wave="rayleigh",
-            parameter=disba_parameter,
+            rel_step=min(max(float(rel_step), 1.0e-4), 0.01),
+            normalize=True,
         )
-        base_model = {
-            "thickness": thickness,
-            "vp": vp,
-            "vs": vs,
-            "rho": rho,
-        }[p]
-        phase_velocity = max(abs(float(result.velocity)), 1.0e-12)
-        return np.asarray(result.kernel, dtype=float) * base_model / phase_velocity
 
     def _kernel_step_curve(self, kernel, thickness):
         kernel = np.asarray(kernel, dtype=float)
@@ -1348,7 +1344,7 @@ class InteractiveFreePlot(_ResponsivePlotMixin, QWidget):
         if mean_vs <= 0:
             return 20.0
         est_period = 2.2 * total_depth / mean_vs
-        return float(np.clip(est_period, 0.5, 20.0))
+        return float(np.clip(est_period, 0.04, 20.0))
 
     def _composite_kernel_over_periods(
             self,
@@ -3741,8 +3737,12 @@ class inv_Window(QMainWindow, inv_w):
             d_vec = np.asarray(d_vec, dtype=float).reshape(-1)
         self.count += 1
         self.beta4call = self.res_all
-        self.alpha4call = 0.9409 + 2.0947 * self.beta4call - 0.8206 * self.beta4call ** 2 + 0.2683 * self.beta4call ** 3 - 0.0251 * self.beta4call ** 4
-        self.rho4call = 1.6612 * self.alpha4call - 0.4721 * self.alpha4call ** 2 + 0.0671 * self.alpha4call ** 3 - 0.0043 * self.alpha4call ** 4 + 0.000106 * self.alpha4call ** 5
+        if str(self.params.get('inittal_method', 'Brocher')).strip() == 'Brocher':
+            self.alpha4call = 0.9409 + 2.0947 * self.beta4call - 0.8206 * self.beta4call ** 2 + 0.2683 * self.beta4call ** 3 - 0.0251 * self.beta4call ** 4
+            self.rho4call = 1.6612 * self.alpha4call - 0.4721 * self.alpha4call ** 2 + 0.0671 * self.alpha4call ** 3 - 0.0043 * self.alpha4call ** 4 + 0.000106 * self.alpha4call ** 5
+        else:
+            self.alpha4call = self.beta4call * 1.73
+            self.rho4call = 0.54 * self.alpha4call + 0.25
         self.d4call = np.broadcast_to(d_vec, self.beta4call.shape).copy()
         try:
             velocity_model2call = np.stack((self.d4call, self.alpha4call, self.beta4call, self.rho4call)).transpose(1, 0, 2)
@@ -4897,6 +4897,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
         self.vel_model = None
         self.FK_DATA = None
+        self.i_pic = 0
         # validator = LicenseValidator(PUBLIC_KEY)
         # result = validator.validate_license("new_license.lic")
         # if result["valid"]:
@@ -5159,6 +5160,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
     def _extract_selected_mode_freqs(self, pic_num, mode):
         try:
+            if not getattr(self, "disp_temp_all", None):
+                return np.array([], dtype=float)
             keys = list(self.disp_temp_all.keys())
             if pic_num < 0 or pic_num >= len(keys):
                 return np.array([], dtype=float)
@@ -5168,10 +5171,16 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
         if raw.ndim != 2:
             return np.array([], dtype=float)
-        if raw.shape[0] == 2:
-            disp = raw
-        elif raw.shape[1] == 2:
-            disp = raw.T
+        if raw.shape[1] == 2 and raw.shape[0] != 2:
+            # Picked curves are stored as (N, 2) with [freq_hz, vel_mps].
+            disp = np.vstack((raw[:, 1], raw[:, 0]))
+        elif raw.shape[0] == 2:
+            if raw.shape[1] > 0:
+                r0_med = float(np.nanmedian(raw[0]))
+                r1_med = float(np.nanmedian(raw[1]))
+                disp = np.vstack((raw[1], raw[0])) if r0_med < r1_med else raw
+            else:
+                disp = raw
         else:
             return np.array([], dtype=float)
 
@@ -5195,36 +5204,108 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             return np.array([], dtype=float)
         return np.unique(freq)
 
-    def plot_sen(self):
-        if self.vel_model is None:
-            print("No inversion model is available for sensitivity calculation.")
-            return
-        try:
-            # 计算图像索引；为空时默认使用当前道
-            station_text = str(self.sen_pick.text()).strip()
-            if station_text == "":
-                pic_num = int(self.i_pic)
-            else:
-                pic_num = int(int(station_text) / int(self.params['step']))
-        except ValueError:
-            print("Invalid input. Enter a valid number.")
-            return
-        if pic_num < 0 or pic_num >= len(self.vel_model):
-            print("The sensitivity channel is outside the available range.")
-            return
+    def _resolve_freeshow_station_index(self, total_count, require_inverted_model=False):
+        total_count = int(total_count)
+        if total_count <= 0:
+            QMessageBox.warning(self, "Notice", "No station data is available for analysis.")
+            return None
 
-        # Simplified UI: use default mode/param.
+        params = getattr(self, "params", None) or {}
+        step = max(int(params.get("step", 1)), 1)
+        b_ch = int(params.get("b_ch", 0))
+        station_text = str(self.sen_pick.text()).strip() if hasattr(self, "sen_pick") else ""
+
+        def _is_valid_model(idx):
+            if not require_inverted_model or self.vel_model is None:
+                return True
+            if idx < 0 or idx >= len(self.vel_model):
+                return False
+            arr = np.asarray(self.vel_model[idx], dtype=float)
+            return (
+                arr.ndim == 2
+                and arr.shape[0] >= 4
+                and np.all(np.isfinite(arr[:4]))
+                and np.all(arr[0] > 0.0)
+                and np.all(arr[2] > 0.0)
+            )
+
+        if station_text == "":
+            idx = max(0, min(int(getattr(self, "i_pic", 0)), total_count - 1))
+            if require_inverted_model and not _is_valid_model(idx):
+                valid_indices = [k for k in range(total_count) if _is_valid_model(k)]
+                if not valid_indices:
+                    QMessageBox.warning(
+                        self,
+                        "Sensitivity Notice",
+                        "No valid inverted velocity model is available yet. Run inversion first.",
+                    )
+                    return None
+                idx = valid_indices[0]
+            return idx
+
+        try:
+            val = int(float(station_text))
+        except (TypeError, ValueError):
+            QMessageBox.warning(self, "Notice", f"Invalid station/channel input: {station_text}")
+            return None
+
+        idx = None
+        if b_ch > 0 and val >= b_ch and (val - b_ch) % step == 0:
+            cand = (val - b_ch) // step
+            if 0 <= cand < total_count:
+                idx = cand
+        elif b_ch == 0 and step > 1 and val >= 0 and val % step == 0 and (val // step) < total_count:
+            idx = val // step
+        elif 0 <= val < total_count:
+            idx = val
+
+        if idx is None:
+            QMessageBox.warning(
+                self,
+                "Notice",
+                f"Station {station_text} is outside available range [0..{total_count - 1}] "
+                f"(channels {b_ch}..{b_ch + (total_count - 1) * step}).",
+            )
+            return None
+
+        if require_inverted_model and not _is_valid_model(idx):
+            QMessageBox.warning(
+                self,
+                "Sensitivity Notice",
+                f"Station index {idx} (Ch {b_ch + idx * step}) has not been inverted yet (Vs <= 0).",
+            )
+            return None
+        return idx
+
+    def plot_sen(self):
+        if self.vel_model is None or len(self.vel_model) == 0:
+            msg = "No inversion model is available for sensitivity calculation."
+            print(msg)
+            QMessageBox.warning(self, "Sensitivity Notice", msg)
+            return
+        pic_num = self._resolve_freeshow_station_index(len(self.vel_model), require_inverted_model=True)
+        if pic_num is None:
+            return
+        self.i_pic = int(pic_num)
+
+        params = getattr(self, "params", None) or {}
+        step = max(int(params.get("step", 1)), 1)
+        b_ch = int(params.get("b_ch", 0))
+        channel_num = b_ch + pic_num * step
         mode = 0
         param_filter = "all"
         freqs = self._extract_selected_mode_freqs(pic_num, mode)
         periods = (1.0 / freqs) if freqs.size else None
-        self.free_plot.plot_sen(
-            pic_num * int(self.params['step']),
-            self.vel_model[pic_num],
-            mode=mode,
-            param_filter=param_filter,
-            periods=periods,
-        )
+        try:
+            self.free_plot.plot_sen(
+                channel_num,
+                self.vel_model[pic_num],
+                mode=mode,
+                param_filter=param_filter,
+                periods=periods,
+            )
+        except Exception as exc:
+            QMessageBox.warning(self, "Sensitivity Error", f"Sensitivity calculation failed: {exc}")
 
     def LTSC(self):
         self.LTSC_window = LTSC_Window()
@@ -5234,59 +5315,87 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self.thread.stop()
 
     def FKdata_update(self, data):
-        self.cc_data[int(self.i_pic)] = data
+        self.cc_data[int(getattr(self, "i_pic", 0))] = data
+
+    def _resolve_spatial_dt_dx(self):
+        file_params = getattr(self, "cc_file_params", None) or {}
+        params = getattr(self, "params", None) or {}
+        params_disp = getattr(self, "params_disp", None) or {}
+        disp_all = (getattr(self, "params_all", None) or {}).get("disp", {})
+
+        dt = None
+        if file_params.get("delta") is not None:
+            dt = float(file_params["delta"])
+        elif file_params.get("samplerate_in_use") is not None and float(file_params["samplerate_in_use"]) > 0:
+            dt = 1.0 / float(file_params["samplerate_in_use"])
+        elif params.get("delta") is not None:
+            dt = float(params["delta"])
+        elif params.get("samplerate_in_use") is not None and float(params["samplerate_in_use"]) > 0:
+            dt = 1.0 / float(params["samplerate_in_use"])
+        elif params_disp.get("dt") is not None:
+            dt = float(params_disp["dt"])
+        elif disp_all.get("dt") is not None:
+            dt = float(disp_all["dt"])
+        elif file_params.get("samplerate") is not None and float(file_params["samplerate"]) > 0:
+            dt = 1.0 / float(file_params["samplerate"])
+        elif params.get("samplerate") is not None and float(params["samplerate"]) > 0:
+            dt = 1.0 / float(params["samplerate"])
+        if dt is None or (not np.isfinite(dt)) or dt <= 0:
+            raise ValueError(f"Invalid sampling interval for spatial analysis: {dt}")
+
+        dx = float(
+            file_params.get(
+                "dr",
+                params.get("dr", params_disp.get("dr", disp_all.get("dr", 1.0))),
+            )
+        )
+        if not np.isfinite(dx) or dx <= 0:
+            raise ValueError(f"Invalid receiver spacing for spatial analysis: {dx}")
+        return dt, dx
 
     def FKdata(self, *_):
-        if self.cc_data is None or len(self.cc_data) == 0:
-            return
-        pic_idx = int(self.i_pic)
-        if pic_idx < 0 or pic_idx >= len(self.cc_data):
-            return
-
         view_mode = self.free_plot.get_analysis_mode()
         if view_mode == "sensitivity":
             self.plot_sen()
             return
 
-        file_params = self.cc_file_params or {}
-        if file_params.get("delta") is not None:
-            dt = float(file_params["delta"])
-        elif file_params.get("samplerate") is not None:
-            dt = 1.0 / float(file_params["samplerate"])
-        elif self.params.get("delta") is not None:
-            dt = float(self.params["delta"])
-        elif self.params.get("samplerate") is not None:
-            dt = 1.0 / float(self.params["samplerate"])
-        else:
-            dt = float(self.params_disp.get("dt", self.params_all['disp']['dt']))
-        if not np.isfinite(dt) or dt <= 0:
-            raise ValueError(f"Invalid sampling interval for spatial analysis: {dt}")
+        if getattr(self, "cc_data", None) is None or len(self.cc_data) == 0:
+            QMessageBox.warning(self, "Notice", "Compute or load cross-correlation data before running FK/Beamforming.")
+            return
+        pic_idx = self._resolve_freeshow_station_index(len(self.cc_data), require_inverted_model=False)
+        if pic_idx is None:
+            return
+        self.i_pic = int(pic_idx)
 
-        dx = float(file_params.get("dr", self.params.get("dr", self.params_disp.get("dr", 1.0))))
-        if not np.isfinite(dx) or dx <= 0:
-            raise ValueError(f"Invalid receiver spacing for spatial analysis: {dx}")
-
-        if view_mode == "beamforming":
-            cc_panel = self.cc_data[pic_idx]
+        try:
+            dt, dx = self._resolve_spatial_dt_dx()
+            cc_panel = np.asarray(self.cc_data[pic_idx], dtype=float)
             fk_cutpoint = self._get_active_cutpoint()
             if fk_cutpoint.size:
                 cc_panel = self._apply_cutpoint_to_cc_data(cc_panel, self.params, fk_cutpoint)
-            self.free_plot.plot_beamforming(
-                cc_panel,
-                dt,
-                dx,
-                pic_idx,
-                self.params,
-                self.params_all.get('disp', {}),
-            )
-            return
 
-        cc_panel = self.cc_data[pic_idx]
-        fk_cutpoint = self._get_active_cutpoint()
-        if fk_cutpoint.size:
-            cc_panel = self._apply_cutpoint_to_cc_data(cc_panel, self.params, fk_cutpoint)
-        self.free_plot.fk_filter(cc_panel, dt, dx, w=0)
-        self.free_plot.plot(self.i_pic, self.params)
+            if view_mode == "beamforming":
+                # Drop row-0 zero-offset autocorrelation when it dominates inter-station NCF amplitudes.
+                if cc_panel.ndim == 2 and cc_panel.shape[0] > 2:
+                    row0_rms = float(np.sqrt(np.mean(cc_panel[0] ** 2)))
+                    other_rms = np.sqrt(np.mean(cc_panel[1:] ** 2, axis=1))
+                    med_other = float(np.median(other_rms)) if other_rms.size > 0 else 0.0
+                    if med_other > 0.0 and row0_rms > 2.5 * med_other:
+                        cc_panel = cc_panel[1:]
+                self.free_plot.plot_beamforming(
+                    cc_panel,
+                    dt,
+                    dx,
+                    pic_idx,
+                    getattr(self, "params", None) or {},
+                    (getattr(self, "params_all", None) or {}).get('disp', {}),
+                )
+                return
+
+            self.free_plot.fk_filter(cc_panel, dt, dx, w=0)
+            self.free_plot.plot(pic_idx, getattr(self, "params", None) or {"step": 1, "b_ch": 0})
+        except Exception as exc:
+            QMessageBox.warning(self, "Analysis Error", f"Failed to run {view_mode}: {exc}")
 
     def handle_output(self, text):
         """处理输出文本"""
