@@ -1,17 +1,23 @@
+# inv Author: LiuFeng(USTC)
+# rewrite by ...
 # @Time : 2024/6/11 10:11
+# @Author : haoran song : shr0928@mail.ustc.edu.cn
 # @File : SDI.py
+import time
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
 
 # import utillis_new_test_1
+from ._surf96_vectorAll_gpu import dltar_vector as _dltar_vector_fast
 from ._surf96_vector_gpu import dltar4_vector
+from .gsurf96 import surf96
 from .model_init import monte_carlo_sampling
 # from utils import *
 from .utillis_new_gpu import *
 from scipy.interpolate import interp2d
 from tqdm import tqdm
-from .fw_surf import *
+from .fw_surf import FORWARD, compute_vp_rho
 
 
 def extract_values_from_nested(data):
@@ -57,6 +63,131 @@ def model_pre(obs, dd, model_num, ):
     dmax = tmax * v_list.max()
 
 
+def _extract_cf_arrays(target):
+    """Extract clean sorted (c_mps, f_hz) 1D float64 arrays from DISpy GUI target."""
+    if isinstance(target, (list, tuple)) and len(target) >= 2:
+        c_raw = np.asarray(target[0], dtype=np.float64).reshape(-1)
+        f_raw = np.asarray(target[1], dtype=np.float64).reshape(-1)
+    else:
+        arr = np.asarray(target, dtype=np.float64)
+        if arr.ndim == 2 and arr.shape[0] >= 2:
+            c_raw = arr[0].reshape(-1)
+            f_raw = arr[1].reshape(-1)
+        elif arr.ndim == 2 and arr.shape[1] >= 2:
+            c_raw = arr[:, 0].reshape(-1)
+            f_raw = arr[:, 1].reshape(-1)
+        else:
+            raise ValueError(f"Unsupported AD target shape: {arr.shape}")
+
+    n = min(c_raw.size, f_raw.size)
+    c_raw = c_raw[:n]
+    f_raw = f_raw[:n]
+    valid = np.isfinite(c_raw) & np.isfinite(f_raw) & (c_raw > 1.0) & (f_raw > 1.0e-4)
+    if not np.any(valid):
+        raise ValueError("Target dispersion curve has no finite positive (c, f) samples.")
+    c_raw = c_raw[valid]
+    f_raw = f_raw[valid]
+    order = np.argsort(f_raw)
+    return c_raw[order], f_raw[order]
+
+
+def _resample_logf_cf(c_mps, f_hz, n_points=24):
+    """Resample monotonic frequency dispersion picks onto log-spaced frequencies."""
+    c_mps = np.asarray(c_mps, dtype=np.float64)
+    f_hz = np.asarray(f_hz, dtype=np.float64)
+    uniq_f, inv_idx = np.unique(f_hz, return_inverse=True)
+    if uniq_f.size != f_hz.size:
+        c_avg = np.zeros_like(uniq_f)
+        np.add.at(c_avg, inv_idx, c_mps)
+        counts = np.bincount(inv_idx)
+        f_hz = uniq_f
+        c_mps = c_avg / np.maximum(counts, 1)
+
+    if f_hz.size <= 1:
+        f_new = np.full(int(n_points), float(f_hz[0]), dtype=np.float64)
+        c_new = np.full(int(n_points), float(c_mps[0]), dtype=np.float64)
+        return c_new, f_new
+
+    f_min = max(float(np.min(f_hz)), 1.0e-4)
+    f_max = max(float(np.max(f_hz)), f_min * 1.0001)
+    f_new = np.geomspace(f_min, f_max, int(n_points))
+    c_new = np.interp(f_new, f_hz, c_mps)
+    return c_new, f_new
+
+
+def _verify_candidates_surf96(vs_cands_kms, h_km, f_obs, c_obs_mps, initial_method="Brocher", top_k=8):
+    """Lightweight fundamental-mode forward verification using gsurf96 on top-K AD candidates."""
+    cands = np.asarray(vs_cands_kms, dtype=np.float64)
+    if cands.ndim == 1:
+        cands = cands[None, :]
+    h_arr = np.maximum(np.asarray(h_km, dtype=np.float64).reshape(-1), 1.0e-4)
+    f_arr = np.maximum(np.asarray(f_obs, dtype=np.float64).reshape(-1), 1.0e-4)
+    c_ref = np.asarray(c_obs_mps, dtype=np.float64).reshape(-1)
+    if f_arr.size == 0 or cands.shape[0] == 0:
+        return 0, float("inf")
+
+    t_obs = 1.0 / f_arr
+    ord_t = np.argsort(t_obs)
+    inv_t = np.argsort(ord_t)
+    t_sorted = np.ascontiguousarray(t_obs[ord_t], dtype=np.float64)
+    method = str(initial_method or "").strip().lower()
+
+    best_idx = 0
+    best_rmse = float("inf")
+    limit = min(int(top_k), cands.shape[0])
+    for idx in range(limit):
+        vs_k = np.ascontiguousarray(np.maximum(cands[idx], 0.05), dtype=np.float64)
+        if method == "brocher":
+            vp_k = 0.9409 + 2.0947 * vs_k - 0.8206 * vs_k ** 2 + 0.2683 * vs_k ** 3 - 0.0251 * vs_k ** 4
+            rho_k = 1.6612 * vp_k - 0.4721 * vp_k ** 2 + 0.0671 * vp_k ** 3 - 0.0043 * vp_k ** 4 + 0.000106 * vp_k ** 5
+        else:
+            vp_k = 1.73 * vs_k
+            rho_k = 0.54 * vp_k + 0.25
+        try:
+            c_pred = surf96(
+                t_sorted,
+                h_arr,
+                np.ascontiguousarray(vp_k, dtype=np.float64),
+                vs_k,
+                np.ascontiguousarray(rho_k, dtype=np.float64),
+                mode=0,
+                itype=0,
+            )
+            c_pred_mps = np.asarray(c_pred, dtype=np.float64).reshape(-1)[inv_t] * 1000.0
+            if np.all(np.isfinite(c_pred_mps)) and np.all(c_pred_mps > 0.0):
+                rmse = float(np.sqrt(np.mean((c_pred_mps - c_ref) ** 2)))
+                if rmse < best_rmse:
+                    best_rmse = rmse
+                    best_idx = idx
+        except Exception:
+            continue
+    return best_idx, best_rmse
+
+
+def _get_param(para, key, default):
+    if isinstance(para, dict):
+        return para.get(key, default)
+    return getattr(para, key, default)
+
+
+def _compute_reg_loss(beta, d=None, inv_object="vs"):
+    """Soft-monotonicity and curvature regularization matching ls_inv."""
+    if beta.shape[1] >= 2:
+        dvs = beta[:, 1:] - beta[:, :-1]
+        mono_viol = torch.relu(-dvs - 0.008)
+        reg = torch.mean((mono_viol / 0.02) ** 2, dim=1)
+    else:
+        reg = torch.zeros(beta.shape[0], dtype=beta.dtype, device=beta.device)
+    if beta.shape[1] >= 3:
+        curv = beta[:, 2:] - 2.0 * beta[:, 1:-1] + beta[:, :-2]
+        reg = reg + 0.2 * torch.mean((curv / 0.05) ** 2, dim=1)
+    reg = 0.02 * reg
+    if d is not None and str(inv_object).lower() == "vsandd" and d.shape[1] > 1:
+        d_scale = torch.clamp(d[:, :-1].abs(), min=1.0e-3)
+        reg = reg + 0.006 * torch.mean(((d[:, 1:] - d[:, :-1]) / d_scale) ** 2, dim=1)
+    return reg
+
+
 class grad_cal():
     def __init__(self,
                  inv_para,
@@ -72,28 +203,23 @@ class grad_cal():
         self.beta1 = None
         self.d = None
         self.init_model = None
-        self.device = device
+        self.device = torch.device(device) if not isinstance(device, torch.device) else device
 
-        f_arr = np.asarray(target[1], dtype=float).reshape(-1)
-        c_arr = np.asarray(target[0], dtype=float).reshape(-1)
-        valid = np.isfinite(f_arr) & np.isfinite(c_arr) & (f_arr > 1.0e-4) & (c_arr > 1.0)
-        if not np.any(valid):
-            raise ValueError("Target dispersion curve has no finite positive (c, f) samples.")
-        f_arr = np.maximum(f_arr[valid], 1.0e-6)
-        c_arr = c_arr[valid]
-        self.t_list = 1.0 / numpy2tensor(f_arr)
-        self.c_list = numpy2tensor(c_arr) / 1000.0
+        c_mps, f_hz = _extract_cf_arrays(target)
+        self.c_obs_mps = c_mps
+        self.f_obs_hz = f_hz
+        self.t_list = torch.tensor(1.0 / f_hz, dtype=torch.float32)
+        self.c_list = torch.tensor(c_mps / 1000.0, dtype=torch.float32)
 
-        self.lr = float(getattr(inv_para, "lr", 0.14))
-        self.es = float(getattr(inv_para, "es", 1e-8))
-        self.vsrange = list(getattr(inv_para, "vsrange", [0.9, 1.2]))
-        self.initial_method = str(getattr(inv_para, "inittal_method", "Brocher"))
+        self.lr = float(_get_param(inv_para, "lr", 0.015))
+        self.es = float(_get_param(inv_para, "es", 1e-7))
+        self.vsrange = _get_param(inv_para, "vsrange", [0.65, 1.55])
+        self.initial_method = _get_param(inv_para, "inittal_method", "Brocher")
 
         self.inv_para = inv_para
         self.target = target
         self.AK135_data = AK135_data
 
-        # inversion result definition.to(self.device)
         self.inv_model = {
             "vs": [],
             "vp": [],
@@ -104,6 +230,9 @@ class grad_cal():
             'compress': True,
             'normalized': True,
             'compress_method': [],
+            'normalize_layers': True,
+            'loss_mode': 'log1p_normc',
+            'det_scale': 1.0e5,
         }
 
     def _layer_bounds(self, layer_definitions, model_num):
@@ -431,155 +560,487 @@ def _grad_cal_inv_pro_stable(
     callback_plotdata2,
     task_id,
     stop_check=None,
+    callback_interval_s=0.5,
+    callback_every=15,
+    verify_with_surf96=True,
 ):
     self.task_id = task_id
+    model_num = max(1, int(_get_param(self.inv_para, "model_num", 64)))
+    iter_max = max(1, int(_get_param(self.inv_para, "iter_max", 100)))
+    self.inv_object = str(_get_param(self.inv_para, "inv_object", "vs")).strip().lower()
 
     models = monte_carlo_sampling(
         layer_params=layer_definitions,
-        n_models=self.inv_para.model_num,
+        n_models=model_num,
     )
-    init_model = np.asarray(extract_values_from_nested(models))
+    init_model = np.asarray(extract_values_from_nested(models), dtype=np.float64)
     self.init_model = init_model
 
-    d = numpy2tensor(init_model[:, :, 0])
-    beta = numpy2tensor(init_model[:, :, 1]) / 1000
-    rho = numpy2tensor(init_model[:, :, 2])
-    alpha = beta
+    d_np_init = np.maximum(init_model[:, :, 0], 1.0e-4)
+    beta_np_init = np.maximum(init_model[:, :, 1] / 1000.0, 0.05)
+    rho_np_init = init_model[:, :, 2]
 
-    self.d, self.beta, self.alpha, self.rho = d, beta, alpha, rho
-    self.beta1 = beta
+    def _run_on_device(run_device):
+        d_cpu = torch.tensor(d_np_init, dtype=torch.float32)
+        beta_cpu = torch.tensor(beta_np_init, dtype=torch.float32)
+        rho_cpu = torch.tensor(rho_np_init, dtype=torch.float32)
 
-    d, alpha, beta, rho = [x.to(self.device) for x in (d, alpha, beta, rho)]
-    c_list = torch.tile(self.c_list.to(self.device), (self.inv_para.model_num, 1))
-    t_list = torch.tile(self.t_list.to(self.device), (self.inv_para.model_num, 1))
+        d_dev = d_cpu.to(run_device)
+        beta_dev = beta_cpu.to(run_device)
+        rho_dev = rho_cpu.to(run_device)
 
-    self.inv_object = self.inv_para.inv_object
-    model = FORWARD(
-        c_list, d, alpha, beta, rho,
-        self.forward_para,
-        self.inv_object,
-        self.initial_method,
-        device=self.device
-    ).to(self.device)
+        c_list = self.c_list.to(run_device).unsqueeze(0).repeat(model_num, 1)
+        t_list = self.t_list.to(run_device).unsqueeze(0).repeat(model_num, 1)
 
-    optim = self.opt(model)
-    iter_max = int(self.inv_para.iter_max)
-    model_num = self.inv_para.model_num
-    lower_b, upper_b, layer_mindepth, layer_maxdepth = self._layer_bounds(layer_definitions, model_num)
-    lower_b = torch.maximum(lower_b, (self.vsrange[0] * beta).to(self.device))
-    upper_b = torch.maximum(upper_b, (self.vsrange[1] * beta).to(self.device))
-    layer_mindepth = torch.maximum(layer_mindepth, torch.ones_like(layer_mindepth) * 1e-3)
-    d, beta, rho = self._stabilize_initial_models(d, beta, rho, lower_b, upper_b)
-    model.d.data.copy_(d)
-    model.beta.data.copy_(beta)
-    model.rho = rho
-    self.d, self.beta, self.alpha, self.rho = d.detach().clone(), beta.detach().clone(), beta.detach().clone(), rho.detach().clone()
+        lower_b, upper_b, layer_mindepth, layer_maxdepth = self._layer_bounds(layer_definitions, model_num)
+        lower_b = lower_b.to(run_device)
+        upper_b = upper_b.to(run_device)
+        layer_mindepth = torch.maximum(layer_mindepth.to(run_device), torch.ones_like(d_dev) * 1.0e-3)
+        layer_maxdepth = layer_maxdepth.to(run_device)
 
-    iter_vs = torch.zeros(iter_max, model_num, beta.shape[-1], device=self.device)
-    iter_thick = torch.zeros(iter_max, model_num, d.shape[-1], device=self.device)
-    loss_list = torch.full((iter_max, model_num), 10.0, device=self.device)
+        lower_b = torch.maximum(lower_b, float(self.vsrange[0]) * beta_dev)
+        upper_b = torch.maximum(upper_b, float(self.vsrange[1]) * beta_dev)
 
-    best_loss_val = float("inf")
-    best_loss_vector = None
-    best_vs = beta.detach().clone()
-    best_thick = d.detach().clone()
-    best_state = {
-        "beta": beta.detach().clone(),
-        "d": d.detach().clone(),
-    }
-    plateau_count = 0
-    patience = max(12, int(getattr(self.inv_para, "step_size", 20)))
-    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
-        optim,
-        mode="min",
-        factor=float(self.inv_para.gamma),
-        patience=max(4, patience // 3),
-        min_lr=max(self.lr * 0.05, 1e-4),
-    )
+        # Prevent shallow surface layer from slipping into higher-mode roots
+        if self.inv_object == "vs" and lower_b.shape[1] >= 1:
+            surf_floor = 0.85 * float(np.min(self.c_obs_mps)) / 1000.0
+            lower_b[:, 0] = torch.minimum(
+                torch.maximum(lower_b[:, 0], torch.full_like(lower_b[:, 0], surf_floor)),
+                upper_b[:, 0] * 0.98,
+            )
 
-    for index in range(iter_max):
-        if stop_check is not None and stop_check():
-            break
-        optim.zero_grad(set_to_none=True)
-        data_loss, _ = model(c_list, t_list)
-        robust_data_loss = torch.log1p(8.0 * torch.clamp(data_loss, min=0.0))
-        reg = self._regularization(model.beta, model.d if self.inv_object == "vsandd" else None)
-        total_loss_vec = robust_data_loss + reg
-        total_loss = torch.mean(total_loss_vec)
-        if not torch.isfinite(total_loss):
+        orig_dev = self.device
+        self.device = run_device
+        try:
+            d_stab, beta_stab, rho_stab = self._stabilize_initial_models(d_dev, beta_dev, rho_dev, lower_b, upper_b)
+        finally:
+            self.device = orig_dev
+
+        alpha_stab, rho_stab = compute_vp_rho(beta_stab, self.initial_method)
+        model = FORWARD(
+            c_list,
+            d_stab,
+            alpha_stab,
+            beta_stab,
+            rho_stab,
+            self.forward_para,
+            self.inv_object,
+            self.initial_method,
+            device=run_device,
+        ).to(run_device)
+        model.d.data.copy_(d_stab)
+        model.beta.data.copy_(beta_stab)
+
+        optim = self.opt(model)
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+            optim,
+            T_max=iter_max,
+            eta_min=max(float(self.lr) * 0.1, 1.0e-4),
+        )
+
+        # Keep GPU-resident tracking without forcing per-iteration .cpu()/.item() sync
+        loss_hist = torch.full((iter_max, model_num), 10.0, device=run_device)
+        best_vs_per_model = beta_stab.detach().clone()
+        best_thick_per_model = d_stab.detach().clone()
+        best_loss_per_model = torch.full((model_num,), float("inf"), device=run_device)
+
+        last_cb_time = 0.0
+        ran_steps = 0
+
+        for index in range(iter_max):
+            if stop_check is not None and stop_check():
+                break
+
+            optim.zero_grad(set_to_none=True)
+            data_loss, _ = model(c_list, t_list)
+            d_curr = model.d if self.inv_object == "vsandd" else None
+            reg = _compute_reg_loss(model.beta, d_curr, self.inv_object)
+            total_loss_vec = data_loss + reg
+            total_loss = torch.mean(total_loss_vec)
+
+            if not torch.isfinite(total_loss):
+                break
+
+            total_loss.backward()
+            self._sanitize_gradients(model)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.5)
+            optim.step()
+            scheduler.step()
+            self._project_parameters(model, lower_b, upper_b, layer_mindepth, layer_maxdepth)
+
             with torch.no_grad():
-                model.beta.data.copy_(best_state["beta"])
-                if self.inv_object == "vsandd":
-                    model.d.data.copy_(best_state["d"])
-            break
+                cur_vs = model.beta.detach()
+                cur_d = model.d.detach() if self.inv_object == "vsandd" else d_stab
+                cur_loss = total_loss_vec.detach()
+                improved_mask = cur_loss < best_loss_per_model
+                best_loss_per_model = torch.where(improved_mask, cur_loss, best_loss_per_model)
+                best_vs_per_model = torch.where(improved_mask.unsqueeze(-1), cur_vs, best_vs_per_model)
+                best_thick_per_model = torch.where(improved_mask.unsqueeze(-1), cur_d, best_thick_per_model)
+                loss_hist[index] = cur_loss
 
-        total_loss.backward()
-        self._sanitize_gradients(model)
-        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=2.0)
-        optim.step()
-        self._project_parameters(model, lower_b, upper_b, layer_mindepth, layer_maxdepth)
+            ran_steps = index + 1
+            now = time.perf_counter()
+            should_emit = (index == 0) or (
+                (index + 1) % max(1, int(callback_every)) == 0
+                and (now - last_cb_time) >= float(callback_interval_s)
+            )
+            if should_emit and index < iter_max - 1:
+                best_i = int(torch.argmin(best_loss_per_model).item())
+                if self.inv_object == "vsandd" and callback_plotdata2 is not None:
+                    callback_plotdata2(best_thick_per_model[best_i].detach().cpu().numpy(), self.task_id)
+                if callback_plotdata is not None:
+                    callback_plotdata(best_vs_per_model[best_i].detach().cpu().numpy(), self.task_id)
+                if callback_plotdata1 is not None:
+                    callback_plotdata1(self.task_id)
+                last_cb_time = now
 
-        current_vs = model.beta.detach().clone()
-        current_thick = model.d.detach().clone() if self.inv_object == "vsandd" else d.detach().clone()
-        iter_vs[index] = current_vs
-        iter_thick[index] = current_thick
-        loss_list[index] = total_loss_vec.detach()
+        if run_device.type == "cuda":
+            torch.cuda.synchronize(run_device)
 
-        current_best = float(torch.min(total_loss_vec).detach().cpu())
-        scheduler.step(current_best)
-        if current_best + float(self.es) < best_loss_val:
-            best_loss_val = current_best
-            best_loss_vector = total_loss_vec.detach().clone()
-            best_vs = current_vs.clone()
-            best_thick = current_thick.clone()
-            best_state = {
-                "beta": model.beta.detach().clone(),
-                "d": current_thick.clone(),
-            }
-            plateau_count = 0
-        else:
-            plateau_count += 1
+        losses_np = best_loss_per_model.detach().cpu().numpy()
+        vs_np = best_vs_per_model.detach().cpu().numpy()
+        thick_np = best_thick_per_model.detach().cpu().numpy()
+        loss_hist_np = loss_hist[: max(ran_steps, 1)].detach().cpu().numpy()
 
-        flat_index = torch.argmin(loss_list[:index + 1]).item()
-        row = flat_index // loss_list.shape[1]
-        col = flat_index % loss_list.shape[1]
-        callback_plotdata2(np.array(iter_thick[row, col].cpu()), self.task_id)
-        callback_plotdata(np.array(iter_vs[row, col].cpu()), self.task_id)
+        return losses_np, vs_np, thick_np, loss_hist_np, d_stab.detach().cpu(), beta_stab.detach().cpu()
+
+    try:
+        try:
+            losses_np, vs_np, thick_np, loss_hist_np, d_init_t, beta_init_t = _run_on_device(self.device)
+        except RuntimeError as exc:
+            if self.device.type == "cuda" and "out of memory" in str(exc).lower():
+                torch.cuda.empty_cache()
+                cpu_dev = torch.device("cpu")
+                losses_np, vs_np, thick_np, loss_hist_np, d_init_t, beta_init_t = _run_on_device(cpu_dev)
+            else:
+                raise
+    finally:
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    order = np.argsort(np.where(np.isfinite(losses_np), losses_np, np.inf))
+    best_rel_idx = 0
+    if verify_with_surf96 and self.inv_object == "vs" and order.size > 0:
+        cand_vs = vs_np[order[: min(8, order.size)]]
+        h_km_single = thick_np[order[0]]
+        best_rel_idx, _ = _verify_candidates_surf96(
+            cand_vs,
+            h_km_single,
+            self.f_obs_hz,
+            self.c_obs_mps,
+            initial_method=self.initial_method,
+            top_k=8,
+        )
+    best_idx = int(order[best_rel_idx]) if order.size > 0 else 0
+
+    if self.inv_object == "vsandd" and callback_plotdata2 is not None:
+        callback_plotdata2(thick_np[best_idx], self.task_id)
+    if callback_plotdata is not None:
+        callback_plotdata(vs_np[best_idx], self.task_id)
+    if callback_plotdata1 is not None:
         callback_plotdata1(self.task_id)
 
-        if plateau_count >= patience:
-            break
+    final_vs_tensor = torch.tensor(vs_np, dtype=torch.float32)
+    inv_vp, inv_rho = compute_vp_rho(final_vs_tensor, self.initial_method)
 
-    if self.device == "cpu":
-        loss_list = list2numpy(loss_list)
-        iter_vs = list2numpy(iter_vs)
-        iter_thick = list2numpy(iter_thick)
-    else:
-        loss_list = loss_list.cpu().detach().numpy()
-        iter_vs = iter_vs.cpu().detach().numpy()
-        iter_thick = iter_thick.cpu().detach().numpy()
+    self.d = d_init_t
+    self.beta = beta_init_t
+    self.alpha = compute_vp_rho(beta_init_t, self.initial_method)[0]
+    self.rho = compute_vp_rho(beta_init_t, self.initial_method)[1]
 
-    final_vs_tensor = best_vs if best_vs is not None else model.beta.detach().clone()
-    final_thick_tensor = best_thick if best_thick is not None else (model.d.detach().clone() if self.inv_object == "vsandd" else d.detach().clone())
-    inv_vs = final_vs_tensor.cpu().detach().numpy()
-    inv_thick = final_thick_tensor.cpu().detach().numpy()
-    inv_vp = 0.9409 + 2.0947 * final_vs_tensor - 0.8206 * final_vs_tensor ** 2 + 0.2683 * final_vs_tensor ** 3 - 0.0251 * final_vs_tensor ** 4
-    inv_rho = 1.6612 * inv_vp - 0.4721 * inv_vp ** 2 + 0.0671 * inv_vp ** 3 - 0.0043 * inv_vp ** 4 + 0.000106 * inv_vp ** 5
     self.inv_model = {
-        "thick": np.asarray(inv_thick).tolist(),
-        "vp": inv_vp.cpu().detach().numpy().tolist(),
-        "vs": inv_vs.tolist(),
-        "rho": inv_rho.cpu().detach().numpy().tolist()
+        "thick": thick_np.tolist(),
+        "vp": inv_vp.numpy().tolist(),
+        "vs": vs_np.tolist(),
+        "rho": inv_rho.numpy().tolist(),
+        "best_idx": best_idx,
+        "best_vs": vs_np[best_idx].tolist(),
+        "best_thick": thick_np[best_idx].tolist(),
     }
     self.inv_process = {
-        "iter_vs": iter_vs.tolist(),
-        "iter_thick": iter_thick.tolist(),
-        "loss": loss_list.tolist(),
-        "best_loss": best_loss_vector.cpu().detach().numpy().tolist() if best_loss_vector is not None else []
+        "iter_vs": [vs_np.tolist()],
+        "iter_thick": [thick_np.tolist()],
+        "loss": loss_hist_np.tolist(),
+        "best_loss": losses_np.tolist(),
     }
 
 
 grad_cal.inv_pro = _grad_cal_inv_pro_stable
+
+
+def invert_subarrays_ad_batch(
+    inv_para,
+    targets_list,
+    layer_defs_list,
+    task_ids=None,
+    device=None,
+    max_batch_models=2048,
+    n_freq=24,
+    callback_plotdata=None,
+    callback_plotdata1=None,
+    callback_plotdata2=None,
+    progress_callback=None,
+    finished_callback=None,
+    stop_check=None,
+    callback_interval_s=0.5,
+):
+    """Simultaneously invert multiple subarrays x M MC models in batched GPU/CPU tensor chunks.
+
+    Designed for responsiveness and stability:
+    - Automatically sizes subarray chunks by `max_batch_models` and free VRAM.
+    - Retries on halved chunk or CPU if CUDA hits out-of-memory.
+    - Respects `stop_check()` between iterations/chunks and throttles UI callbacks.
+    """
+    n_tasks = len(targets_list)
+    if n_tasks == 0:
+        return {}
+
+    if task_ids is None:
+        task_ids = list(range(n_tasks))
+
+    if device is None:
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    elif not isinstance(device, torch.device):
+        device = torch.device(device)
+
+    model_num = max(1, int(_get_param(inv_para, "model_num", 64)))
+    iter_max = max(1, int(_get_param(inv_para, "iter_max", 100)))
+    lr = float(_get_param(inv_para, "lr", 0.015))
+    vsrange = _get_param(inv_para, "vsrange", [0.65, 1.55])
+    initial_method = _get_param(inv_para, "inittal_method", "Brocher")
+    inv_object = str(_get_param(inv_para, "inv_object", "vs")).strip().lower()
+    opt_name = str(_get_param(inv_para, "optimizer", "Adam")).strip()
+    det_scale = 1.0e5
+
+    # Group by identical layer count (nearly always all subarrays fall in 1 group)
+    groups = {}
+    for pos in range(n_tasks):
+        n_lay = len(layer_defs_list[pos])
+        groups.setdefault(n_lay, []).append(pos)
+
+    results = {}
+    completed_count = 0
+    last_prog_ts = 0.0
+
+    def _run_chunk(chunk_positions, n_lay, run_device):
+        k_sub = len(chunk_positions)
+        B = k_sub * model_num
+        f_obs_list = []
+        c_obs_list = []
+        c_res_arr = np.zeros((k_sub, n_freq), dtype=np.float32)
+        f_res_arr = np.zeros((k_sub, n_freq), dtype=np.float32)
+        beta0_np = np.zeros((B, n_lay), dtype=np.float32)
+        d0_np = np.zeros((B, n_lay), dtype=np.float32)
+        lb_vs_np = np.zeros((B, n_lay), dtype=np.float32)
+        ub_vs_np = np.zeros((B, n_lay), dtype=np.float32)
+        lb_d_np = np.zeros((B, n_lay), dtype=np.float32)
+        ub_d_np = np.zeros((B, n_lay), dtype=np.float32)
+
+        for local_i, pos in enumerate(chunk_positions):
+            c_mps, f_hz = _extract_cf_arrays(targets_list[pos])
+            f_obs_list.append(f_hz)
+            c_obs_list.append(c_mps)
+            c_r, f_r = _resample_logf_cf(c_mps, f_hz, n_points=n_freq)
+            c_res_arr[local_i] = (c_r / 1000.0).astype(np.float32)
+            f_res_arr[local_i] = f_r.astype(np.float32)
+
+            ld = layer_defs_list[pos]
+            mc = np.asarray(
+                extract_values_from_nested(monte_carlo_sampling(layer_params=ld, n_models=model_num)),
+                dtype=np.float64,
+            )
+            d_mc = np.maximum(mc[:, :, 0], 1.0e-4)
+            vs_mc = np.maximum(mc[:, :, 1] / 1000.0, 0.05)
+
+            vs_min_l = np.array([max(float(l["vs"][0]) / 1000.0, 0.02) for l in ld], dtype=np.float64)
+            vs_max_l = np.array([max(float(l["vs"][1]) / 1000.0, vs_min_l[j] + 1e-3) for j, l in enumerate(ld)], dtype=np.float64)
+            d_min_l = np.array([max(float(l["d"][0]), 1.0e-3) for l in ld], dtype=np.float64)
+            d_max_l = np.array([max(float(l["d"][1]), d_min_l[j]) for j, l in enumerate(ld)], dtype=np.float64)
+
+            lb_m = np.maximum(vs_min_l[None, :], float(vsrange[0]) * vs_mc)
+            ub_m = np.maximum(vs_max_l[None, :], float(vsrange[1]) * vs_mc)
+            if inv_object == "vs" and n_lay >= 1:
+                surf_floor = 0.85 * float(np.min(c_mps)) / 1000.0
+                lb_m[:, 0] = np.minimum(np.maximum(lb_m[:, 0], surf_floor), ub_m[:, 0] * 0.98)
+
+            # Stabilize initial models gently against strong non-physical drops
+            if n_lay > 2:
+                vs_mc[:, 1:-1] = 0.25 * vs_mc[:, :-2] + 0.50 * vs_mc[:, 1:-1] + 0.25 * vs_mc[:, 2:]
+            for j in range(1, n_lay):
+                vs_mc[:, j] = np.clip(vs_mc[:, j], vs_mc[:, j - 1] * 0.90, vs_mc[:, j - 1] * 1.45)
+            vs_mc = np.clip(vs_mc, lb_m, ub_m)
+
+            sl = slice(local_i * model_num, (local_i + 1) * model_num)
+            beta0_np[sl] = vs_mc.astype(np.float32)
+            d0_np[sl] = d_mc.astype(np.float32)
+            lb_vs_np[sl] = lb_m.astype(np.float32)
+            ub_vs_np[sl] = ub_m.astype(np.float32)
+            lb_d_np[sl] = d_min_l[None, :].astype(np.float32)
+            ub_d_np[sl] = d_max_l[None, :].astype(np.float32)
+
+        c_b = torch.tensor(np.repeat(c_res_arr, model_num, axis=0), dtype=torch.float32, device=run_device)
+        t_b = torch.tensor(np.repeat(1.0 / np.maximum(f_res_arr, 1e-4), model_num, axis=0), dtype=torch.float32, device=run_device)
+        d_b = torch.tensor(d0_np, dtype=torch.float32, device=run_device)
+        lb_vs_t = torch.tensor(lb_vs_np, dtype=torch.float32, device=run_device)
+        ub_vs_t = torch.tensor(ub_vs_np, dtype=torch.float32, device=run_device)
+        lb_d_t = torch.tensor(lb_d_np, dtype=torch.float32, device=run_device)
+        ub_d_t = torch.tensor(ub_d_np, dtype=torch.float32, device=run_device)
+
+        beta = torch.nn.Parameter(torch.tensor(beta0_np, dtype=torch.float32, device=run_device))
+        params = [beta]
+        if inv_object == "vsandd":
+            d_param = torch.nn.Parameter(d_b.clone())
+            params.append(d_param)
+        else:
+            d_param = d_b
+
+        if opt_name == "AdamW":
+            optim = torch.optim.AdamW(params, lr=lr, weight_decay=1e-4, betas=(0.9, 0.98))
+        elif opt_name == "SGD":
+            optim = torch.optim.SGD(params, lr=lr, momentum=0.85, nesterov=True)
+        else:
+            optim = torch.optim.Adam(params, lr=lr, betas=(0.9, 0.98))
+
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+            optim,
+            T_max=iter_max,
+            eta_min=max(lr * 0.1, 1.0e-4),
+        )
+
+        best_loss = torch.full((B,), float("inf"), device=run_device)
+        best_vs = beta.detach().clone()
+        best_d = d_param.detach().clone()
+
+        for index in range(iter_max):
+            if stop_check is not None and stop_check():
+                break
+            optim.zero_grad(set_to_none=True)
+            alpha_p, rho_p = compute_vp_rho(beta, initial_method)
+            F = _dltar_vector_fast(c_b, t_b, d_param, alpha_p, beta, rho_p, 2, -1, device=run_device, normalize=True)
+            dloss = torch.mean(torch.log1p(det_scale * torch.abs(F)), dim=1)
+            reg = _compute_reg_loss(beta, d_param if inv_object == "vsandd" else None, inv_object)
+            total_vec = dloss + reg
+            total = torch.mean(total_vec)
+            if not torch.isfinite(total):
+                break
+            total.backward()
+            for p_item in params:
+                if p_item.grad is not None:
+                    p_item.grad.data = torch.nan_to_num(p_item.grad.data, nan=0.0, posinf=0.0, neginf=0.0)
+            torch.nn.utils.clip_grad_norm_(params, max_norm=1.5)
+            optim.step()
+            scheduler.step()
+
+            with torch.no_grad():
+                beta.data = torch.nan_to_num(beta.data, nan=0.0, posinf=0.0, neginf=0.0).clamp_(lb_vs_t, ub_vs_t)
+                if n_lay > 1:
+                    max_drop = 0.16 if inv_object == "vs" else 0.12
+                    rise_cap = 1.35 if inv_object == "vs" else 1.28
+                    for j in range(1, n_lay):
+                        prev = beta.data[:, j - 1]
+                        beta.data[:, j] = torch.maximum(beta.data[:, j], prev * (1.0 - max_drop))
+                        beta.data[:, j] = torch.minimum(beta.data[:, j], torch.minimum(prev * rise_cap, ub_vs_t[:, j]))
+                if inv_object == "vsandd":
+                    d_param.data = torch.nan_to_num(d_param.data, nan=0.0, posinf=0.0, neginf=0.0).clamp_(lb_d_t, ub_d_t)
+
+                cur_loss = total_vec.detach()
+                imp = cur_loss < best_loss
+                best_loss = torch.where(imp, cur_loss, best_loss)
+                best_vs = torch.where(imp.unsqueeze(-1), beta.detach(), best_vs)
+                best_d = torch.where(imp.unsqueeze(-1), d_param.detach(), best_d)
+
+        if run_device.type == "cuda":
+            torch.cuda.synchronize(run_device)
+
+        scores_mat = best_loss.view(k_sub, model_num).detach().cpu().numpy()
+        vs_mat = best_vs.view(k_sub, model_num, n_lay).detach().cpu().numpy()
+        d_mat = best_d.view(k_sub, model_num, n_lay).detach().cpu().numpy()
+
+        chunk_res = {}
+        for local_i, pos in enumerate(chunk_positions):
+            tid = task_ids[pos]
+            s_row = np.where(np.isfinite(scores_mat[local_i]), scores_mat[local_i], np.inf)
+            order = np.argsort(s_row)
+            rel_idx = 0
+            if inv_object == "vs" and order.size > 0:
+                cands = vs_mat[local_i, order[: min(8, order.size)]]
+                rel_idx, _ = _verify_candidates_surf96(
+                    cands,
+                    d_mat[local_i, order[0]],
+                    f_obs_list[local_i],
+                    c_obs_list[local_i],
+                    initial_method=initial_method,
+                    top_k=8,
+                )
+            b_idx = int(order[rel_idx])
+            chunk_res[pos] = {
+                "task_id": tid,
+                "vs": vs_mat[local_i, b_idx],
+                "thick": d_mat[local_i, b_idx],
+                "loss": float(s_row[b_idx]),
+            }
+        return chunk_res
+
+    for n_lay, pos_list in groups.items():
+        if stop_check is not None and stop_check():
+            break
+
+        eff_max_models = max(model_num, int(max_batch_models))
+        if device.type == "cuda":
+            try:
+                free_bytes, _ = torch.cuda.mem_get_info(device)
+                if free_bytes < 1.5 * (1024 ** 3):
+                    eff_max_models = min(eff_max_models, max(model_num, 512))
+            except Exception:
+                pass
+        sub_per_chunk = max(1, eff_max_models // model_num)
+
+        idx_cursor = 0
+        while idx_cursor < len(pos_list):
+            if stop_check is not None and stop_check():
+                break
+            chunk = pos_list[idx_cursor : idx_cursor + sub_per_chunk]
+            run_dev = device
+            chunk_out = None
+            while chunk_out is None:
+                try:
+                    chunk_out = _run_chunk(chunk, n_lay, run_dev)
+                except RuntimeError as exc:
+                    if run_dev.type == "cuda" and "out of memory" in str(exc).lower():
+                        torch.cuda.empty_cache()
+                        if len(chunk) > 1:
+                            sub_per_chunk = max(1, len(chunk) // 2)
+                            chunk = pos_list[idx_cursor : idx_cursor + sub_per_chunk]
+                        else:
+                            run_dev = torch.device("cpu")
+                    else:
+                        raise
+                finally:
+                    if run_dev.type == "cuda":
+                        torch.cuda.empty_cache()
+
+            for pos in chunk:
+                item = chunk_out[pos]
+                results[pos] = item
+                tid = item["task_id"]
+                if inv_object == "vsandd" and callback_plotdata2 is not None:
+                    callback_plotdata2(item["thick"], tid)
+                if callback_plotdata is not None:
+                    callback_plotdata(item["vs"], tid)
+                if callback_plotdata1 is not None:
+                    callback_plotdata1(tid)
+                if finished_callback is not None:
+                    finished_callback(tid)
+                completed_count += 1
+                now = time.perf_counter()
+                if progress_callback is not None and ((now - last_prog_ts) >= float(callback_interval_s) or completed_count == n_tasks):
+                    progress_callback(tid)
+                    last_prog_ts = now
+
+            idx_cursor += len(chunk)
+
+    return results
+
 
 def Forward_t(self):
     alpha = numpy2tensor(list2numpy(velocity_model[:, 1])).to('cpu')

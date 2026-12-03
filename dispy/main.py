@@ -50,6 +50,7 @@ import io
 from . import disp_cal
 from torch.utils.data import DataLoader
 from .SDI import *
+from .SDI import grad_cal, invert_subarrays_ad_batch
 from .utillis_new_gpu import *
 from .main_window import Ui_MainWindow
 from .pick_window import Ui_MainWindow as pick_w
@@ -3288,17 +3289,66 @@ class inv_Window(QMainWindow, inv_w):
         self.params = _ensure_default_inv_params(self.params)
         self._refresh_inversion_models()
         self.clean_finished_tasks()
+        if any(getattr(t, "_is_ad_batch", False) for t in self.active_threads):
+            self.show_ccmessage("Batched AD inversion is already running.")
+            return
+
         if hasattr(self, "timer") and self.timer.isActive():
             self.timer.stop()
 
         n_tasks = len(self.disp_temp_all)
         is_ls = bool(self.params.get("ls", True))
-        if is_ls:
-            _warmup_surf96_safe()
-
         self.completed_tasks = 0
         self.dispbar.setRange(0, max(n_tasks, 1))
         self.dispbar.setValue(0)
+
+        if (not is_ls) and n_tasks > 1:
+            self.channel_name = list(self.disp_temp_all.keys())
+            inv_para = dict_to_namespace(self.params)
+            task_invert_thickness = _should_invert_thickness(inv_para)
+            targets_list = []
+            layer_defs_list = []
+            task_ids = list(range(n_tasks))
+            for tid in task_ids:
+                self.task_invert_thickness[tid] = bool(task_invert_thickness)
+                targets_list.append(self._extract_target_for_task(tid))
+                ld = self._build_layer_definitions_for_task(tid, prefer_existing_result=False)
+                layer_defs_list.append(ld)
+                init_thickness = np.asarray([float(layer["d"][0]) for layer in ld], dtype=float)
+                self.thickness_all[tid] = init_thickness.copy()
+                if self.d is None or tid == int(getattr(self, "pic_num", -1)):
+                    self.d = init_thickness.copy()
+                self.running_task_ids.add(tid)
+
+            self.count = 0
+            max_batch_models = int(self.params.get("ad_max_batch_models", 2048))
+            n_freq = max(8, int(self.params.get("disp_resample_points", 24)))
+            batch_thread = run_inv_ad_batch(
+                inv_para,
+                targets_list,
+                layer_defs_list,
+                task_ids=task_ids,
+                max_batch_models=max_batch_models,
+                n_freq=n_freq,
+            )
+            batch_thread._is_ad_batch = True
+            batch_thread.progress_data2.connect(lambda data, tid: self.get_d(data, tid))
+            batch_thread.progress_data.connect(lambda data, tid: self.plot_res(data, tid))
+            batch_thread.progress_data1.connect(
+                lambda tid, tgts=targets_list: self.plot_disp_pro(tid, tgts[int(tid)])
+            )
+            batch_thread.progress_text.connect(self.show_ccmessage)
+            batch_thread.progress_step.connect(self.update_inv_progress)
+            batch_thread.finished_signal.connect(lambda tid: self.on_task_finished(tid))
+            batch_thread.batch_done_signal.connect(self.clean_finished_tasks)
+            self.active_threads.append(batch_thread)
+            batch_thread.start()
+            self.show_ccmessage(f"Started batched AD inversion for {n_tasks} subarrays.")
+            return
+
+        if is_ls:
+            _warmup_surf96_safe()
+
         self.max_threads = 1
         self.memory_per_thread = 512
         self.max_task_id = n_tasks
@@ -4088,6 +4138,71 @@ class run_inv(QThread):
             self.error_signal.emit(self.task_id, str(exc))
         finally:
             self.finished_signal.emit(self.task_id)
+
+
+class run_inv_ad_batch(QThread):
+    """Background QThread executing batched multi-subarray AD inversion cleanly."""
+    progress_data = pyqtSignal(np.ndarray, int)
+    progress_data1 = pyqtSignal(int)
+    progress_data2 = pyqtSignal(np.ndarray, int)
+    progress_text = pyqtSignal(str)
+    progress_step = pyqtSignal(int)
+    finished_signal = pyqtSignal(int)
+    batch_done_signal = pyqtSignal()
+
+    def __init__(self, params, targets_list, layer_defs_list, task_ids=None, max_batch_models=2048, n_freq=24):
+        super().__init__()
+        self.params = params
+        self.targets_list = targets_list
+        self.layer_defs_list = layer_defs_list
+        self.task_ids = list(task_ids) if task_ids is not None else list(range(len(targets_list)))
+        self.max_batch_models = max(64, int(max_batch_models))
+        self.n_freq = max(8, int(n_freq))
+
+    def run(self):
+        emitted_done = set()
+        req_dev = str(getattr(self.params, "device", "cuda")).strip().lower()
+        use_dev = torch.device(
+            "cuda"
+            if (req_dev != "cpu" and (not getattr(self.params, "cpu_only", False)) and torch.cuda.is_available())
+            else "cpu"
+        )
+
+        def _on_finished(tid):
+            emitted_done.add(int(tid))
+            self.finished_signal.emit(int(tid))
+
+        try:
+            invert_subarrays_ad_batch(
+                self.params,
+                self.targets_list,
+                self.layer_defs_list,
+                task_ids=self.task_ids,
+                device=use_dev,
+                max_batch_models=self.max_batch_models,
+                n_freq=self.n_freq,
+                callback_plotdata=lambda arr, tid: self.progress_data.emit(np.asarray(arr, dtype=float), int(tid)),
+                callback_plotdata1=lambda tid: self.progress_data1.emit(int(tid)),
+                callback_plotdata2=lambda arr, tid: self.progress_data2.emit(np.asarray(arr, dtype=float), int(tid)),
+                progress_callback=lambda tid: self.progress_step.emit(int(tid)),
+                finished_callback=_on_finished,
+                stop_check=self.isInterruptionRequested,
+            )
+            self.progress_text.emit(f"Batched AD inversion completed ({len(emitted_done)}/{len(self.task_ids)} tasks).")
+        except Exception as exc:
+            import traceback
+            traceback.print_exc()
+            self.progress_text.emit(f"Batched AD inversion failed: {exc}")
+        finally:
+            for tid in self.task_ids:
+                if int(tid) not in emitted_done:
+                    self.finished_signal.emit(int(tid))
+            if use_dev.type == "cuda" and torch.cuda.is_available():
+                try:
+                    torch.cuda.empty_cache()
+                except Exception:
+                    pass
+            self.batch_done_signal.emit()
             
 class RenderTask(QRunnable):
     """异步渲染任务"""
