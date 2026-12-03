@@ -175,8 +175,8 @@ If you connect over SSH and need the GUI window, use X11 forwarding (`ssh -X`) o
 
 ### 3. Reproducible Hefei Workflows (3 Tracks)
 
-Reference dataset: [Mendeley Data (`doi:10.17632/6stx9wytt9.1`)](https://doi.org/10.17632/6stx9wytt9.1)  
-Release assets (`unet1.pth`, precomputed `DISpy_NCF_28x121x3000.h5`): [GitHub Release `v1.0.0`](https://github.com/shr1998/DISpy-public/releases/tag/v1.0.0)
+Reference dataset (`DISpy_NCF_28x121x3000.h5`, raw 15-min HDF5 blocks, `unet1.pth`): [Mendeley Data (`doi:10.17632/6stx9wytt9.1`)](https://doi.org/10.17632/6stx9wytt9.1)  
+Release weight (`unet1.pth`, ~151 MB): [GitHub Release `v1.0.0`](https://github.com/shr1998/DISpy-public/releases/tag/v1.0.0)
 
 #### Track 1 — Zero-Download 2D Inversion Demo (~25 s, bundled in repo)
 No external files required. Uses the bundled 24-subarray fundamental-mode picks [`data/demo/hefei_24subarrays_picks.pkl`](data/demo/hefei_24subarrays_picks.pkl) and the Figure 9 inversion presets [`configs/hefei_24subarrays_ls.yaml`](configs/hefei_24subarrays_ls.yaml) / [`configs/hefei_24subarrays_ad.yaml`](configs/hefei_24subarrays_ad.yaml):
@@ -189,7 +189,7 @@ python tools/manual_tests/run_hefei_2d_inversion_demo.py
 Or in the GUI (`python main.py`): select `configs/hefei_24subarrays_ls.yaml` (or `_ad.yaml`) → click **Paraload** → **disp_load** (choose `data/demo/hefei_24subarrays_picks.pkl` on the first prompt, click **Cancel** on the dispersion-image prompt) → **inv** → **run inversion**.
 
 #### Track 2 — Precomputed 28-Subarray NCF → Dispersion → U-Net Picking → 2D Inversion (~220 MB download)
-1. Download `DISpy_NCF_28x121x3000.h5` (into `data/`) and `unet1.pth` (into `models/`) from [GitHub Release `v1.0.0`](https://github.com/shr1998/DISpy-public/releases/tag/v1.0.0) or [Mendeley Data](https://doi.org/10.17632/6stx9wytt9.1).
+1. Download `unet1.pth` (~151 MB, into `models/`) from [GitHub Release `v1.0.0`](https://github.com/shr1998/DISpy-public/releases/tag/v1.0.0) or [Mendeley Data](https://doi.org/10.17632/6stx9wytt9.1), and download `DISpy_NCF_28x121x3000.h5` (~78 MB, into `data/`) from [Mendeley Data](https://doi.org/10.17632/6stx9wytt9.1).
 2. Launch `python main.py`, load `configs/hefei_24subarrays_ls.yaml` (**Paraload**), then **cc_load** → `data/DISpy_NCF_28x121x3000.h5` (parameters auto-load from HDF5 metadata) → **Run DISP** (channels `400..670`) → **pick_ML** → **Model Load** (`models/unet1.pth`) → **PICK** → **inv** → **run inversion**.
 
 #### Track 3 — Raw HDF5 Cross-Correlation → Dispersion (84 MB single block or 8 GB full day)
