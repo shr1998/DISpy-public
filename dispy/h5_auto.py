@@ -35,6 +35,21 @@ DATASET_NAME_HINTS = (
     "traces",
 )
 
+NON_WAVEFORM_NAME_HINTS = (
+    "mask",
+    "meta",
+    "header",
+    "coord",
+    "coords",
+    "index",
+    "calib",
+    "table",
+    "flag",
+    "quality",
+    "info",
+    "time",
+)
+
 PARAM_KEYWORDS = {
     "samplerate": (
         "outputdatarate",
@@ -167,6 +182,25 @@ def scan_h5(file_or_path):
     return datasets, attrs
 
 
+def _is_valid_2d_waveform_dataset(obj) -> bool:
+    return (
+        isinstance(obj, h5py.Dataset)
+        and obj.ndim == 2
+        and obj.dtype.kind in "iuf"
+        and 0 not in obj.shape
+    )
+
+
+def _first_configured(*values):
+    for value in values:
+        if value is None:
+            continue
+        if isinstance(value, str) and not value.strip():
+            continue
+        return value
+    return None
+
+
 def find_data_struct(file_or_path, preferred=None):
     """Find the most likely numeric signal dataset path in an H5 file."""
     close_after = False
@@ -177,34 +211,47 @@ def find_data_struct(file_or_path, preferred=None):
         h5 = file_or_path
 
     try:
-        if preferred and preferred in h5 and isinstance(h5[preferred], h5py.Dataset):
-            return preferred
+        if preferred is not None:
+            pref = str(preferred).strip().lstrip("/")
+            if pref and pref in h5 and isinstance(h5[pref], h5py.Dataset):
+                return pref
 
         classic = "Acquisition/Raw[0]/RawData"
-        if classic in h5 and isinstance(h5[classic], h5py.Dataset):
+        if classic in h5 and _is_valid_2d_waveform_dataset(h5[classic]):
             return classic
 
         candidates = []
 
         def visitor(name, obj):
-            if not isinstance(obj, h5py.Dataset):
+            if not _is_valid_2d_waveform_dataset(obj):
                 return
-            if obj.ndim < 2:
-                return
-            if not np.issubdtype(obj.dtype, np.number):
-                return
+            size = int(obj.shape[0]) * int(obj.shape[1])
+            is_matrix = 1 if (obj.shape[0] >= 2 and obj.shape[1] >= 2) else 0
+            leaf_lower = name.rsplit("/", 1)[-1].lower()
             clean_name = name.lower().replace("/", "")
-            hint_score = 0
-            for hint in DATASET_NAME_HINTS:
-                if hint in clean_name:
-                    hint_score += 10
-            candidates.append((hint_score, int(np.prod(obj.shape)), name))
+            is_aux = any(bad in leaf_lower for bad in NON_WAVEFORM_NAME_HINTS)
+            has_hint = 1 if (not is_aux and any(hint in clean_name for hint in DATASET_NAME_HINTS)) else 0
+            candidates.append({
+                "name": name,
+                "size": size,
+                "is_matrix": is_matrix,
+                "has_hint": has_hint,
+            })
 
         h5.visititems(visitor)
         if not candidates:
             return None
-        candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
-        return candidates[0][2]
+        matrix_sizes = [c["size"] for c in candidates if c["is_matrix"]]
+        max_size = max(matrix_sizes) if matrix_sizes else max(c["size"] for c in candidates)
+        candidates.sort(
+            key=lambda c: (
+                -c["is_matrix"],
+                -(c["has_hint"] if c["size"] >= max_size * 0.1 else 0),
+                -c["size"],
+                c["name"],
+            )
+        )
+        return candidates[0]["name"]
     finally:
         if close_after:
             h5.close()
@@ -223,13 +270,26 @@ def resolve_h5_files(data_path, pattern=None):
     if path.is_file():
         candidates = [path]
     elif path.is_dir():
-        candidates = path.glob(clean_pattern or "*")
-    elif has_magic(path.name) and path.parent.is_dir() and not clean_pattern:
-        candidates = path.parent.glob(path.name)
-    elif has_magic(raw_path):
-        candidates = [Path(p) for p in sorted(glob_module_glob(raw_path))]
+        rel_pat = clean_pattern.lstrip("/\\") or "*" if clean_pattern else "*"
+        candidates = path.glob(rel_pat)
     else:
-        candidates = []
+        parent_dir = None
+        for parent in path.parents:
+            if parent.is_dir():
+                parent_dir = parent
+                break
+        if parent_dir is not None:
+            rel_tail = path.relative_to(parent_dir).as_posix()
+            if has_magic(rel_tail):
+                candidates = parent_dir.glob(rel_tail)
+            elif has_magic(raw_path):
+                candidates = [Path(p) for p in sorted(glob_module_glob(raw_path, recursive=True))]
+            else:
+                candidates = []
+        elif has_magic(raw_path):
+            candidates = [Path(p) for p in sorted(glob_module_glob(raw_path, recursive=True))]
+        else:
+            candidates = []
     matches = sorted({str(p.resolve()) for p in candidates
                       if p.is_file() and p.suffix.lower() in suffixes})
     if not matches:
@@ -305,7 +365,8 @@ def _resolve_attribute(attrs, data_struct, field, parse, units=()):
 def validate_h5_sampling(params, metadata, time_samples):
     """Validate the configured rate before allocating processing buffers."""
     try:
-        rate = float(params.get("samplerate", metadata.get("samplerate")))
+        raw_rate = _first_configured(params.get("samplerate"), metadata.get("samplerate"))
+        rate = float(raw_rate)
     except (TypeError, ValueError):
         raise ValueError(metadata.get("samplerate_warning", "Specify samplerate in Hz.")) from None
     if not np.isfinite(rate) or rate <= 0:
@@ -314,7 +375,7 @@ def validate_h5_sampling(params, metadata, time_samples):
     if observed is not None and not np.isclose(rate, observed, rtol=1e-6, atol=0):
         raise ValueError(f"Configured samplerate {rate:g} Hz disagrees with HDF5 metadata {observed:g} Hz.")
     for duration in (params.get("time_len"), metadata.get("time_len")):
-        if duration is None:
+        if duration is None or (isinstance(duration, str) and not duration.strip()):
             continue
         seconds = _quantity(duration, "", {"s": 1}, "s", (1e-9, float("inf")))
         if seconds is None or not np.isfinite(seconds):
@@ -360,7 +421,8 @@ def _waveform_sample_clock(file_or_path, data_struct, shape):
 
 
 def validate_h5_spacing(params, metadata):
-    spacing = _quantity(params.get("dr", metadata.get("dr")), "", {"m": 1}, "m", _SPACING_RANGE)
+    raw_spacing = _first_configured(params.get("dr"), metadata.get("dr"))
+    spacing = _quantity(raw_spacing, "", {"m": 1}, "m", _SPACING_RANGE)
     if spacing is None:
         raise ValueError(metadata.get("dr_warning", "Specify a valid positive channel spacing (dr) in meters."))
     observed = metadata.get("dr")

@@ -754,7 +754,10 @@ def cut_cal_data(params, callback_func, callback_plotdata, callback_str, callbac
             params_temp = read_data(f, data_struct, para=True, data_temp=False)
         params['samplerate'] = validate_h5_sampling(params, params_temp, time_samples)
         params['dr'] = validate_h5_spacing(params, params_temp)
-        params['time_len'] = float(params.get('time_len', params_temp.get('time_len', 0)))
+        raw_time_len = params.get('time_len')
+        if raw_time_len is None or (isinstance(raw_time_len, str) and not raw_time_len.strip()):
+            raw_time_len = params_temp.get('time_len', 0)
+        params['time_len'] = float(raw_time_len)
         if not np.isfinite(params['time_len']) or params['time_len'] <= 0:
             raise ValueError("Specify the HDF5 file duration (time_len) in seconds.")
         h5_input = {key: params[key] for key in ('samplerate', 'dr', 'time_len')}
@@ -765,7 +768,7 @@ def cut_cal_data(params, callback_func, callback_plotdata, callback_str, callbac
         base_path = params['data_path']
         shape_pat = params.get('shape') or '*'
         if os.path.isdir(base_path):
-            file = glob.glob(os.path.join(base_path, shape_pat))
+            file = glob.glob(os.path.join(glob.escape(base_path), shape_pat), recursive=True)
         else:
             file = glob.glob(f"{base_path}{shape_pat}")
         file.sort()
