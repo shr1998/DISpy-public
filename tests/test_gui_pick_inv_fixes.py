@@ -442,6 +442,95 @@ class TestGuiPickAndInvFixes(unittest.TestCase):
         finally:
             inv_win.close()
 
+    def test_freeshow_no_station_selected_beamforming_and_sensitivity_safe(self):
+        orig_stdout, orig_stderr = sys.stdout, sys.stderr
+        win = MainWindow()
+        try:
+            win.params = {"b_ch": 400, "step": 10, "dr": 2.0, "samplerate": 100.0, "samplerate_in_use": 50.0}
+            win.params_disp = {"fmin": 2.0, "fmax": 18.0, "vmin": 150.0, "vmax": 800.0, "dr": 2.0}
+            win.params_all = {"cc": dict(win.params), "disp": dict(win.params_disp)}
+            win.sen_pick.setText("")
+
+            # Sensitivity with partial vel_model (station 0 uninverted, station 2 valid) & cc_data=None
+            win.disp_temp_all = {
+                "400": np.column_stack((np.linspace(3.0, 15.0, 8), np.linspace(450.0, 240.0, 8))),
+                "410": np.column_stack((np.linspace(3.0, 15.0, 8), np.linspace(450.0, 240.0, 8))),
+                "420": np.column_stack((np.linspace(3.0, 15.0, 8), np.linspace(450.0, 240.0, 8))),
+            }
+            vel_model = np.zeros((3, 4, 5), dtype=float)
+            thk = np.full(5, 0.0085, dtype=float)
+            vs = np.array([0.22, 0.30, 0.40, 0.52, 0.68], dtype=float)
+            vp = vs * 1.73
+            rho = 0.54 * vp + 0.25
+            vel_model[2] = np.vstack((thk, vp, vs, rho))
+            win.vel_model = vel_model
+
+            freqs = win._extract_selected_mode_freqs(2, 0)
+            self.assertGreaterEqual(float(np.min(freqs)), 3.0)
+            self.assertLessEqual(float(np.max(freqs)), 15.0)
+
+            idx_sen = win.free_plot.analysis_combo.findData("sensitivity")
+            win.free_plot.analysis_combo.setCurrentIndex(idx_sen)
+            win.FKdata()
+            self.assertIn("Channel 420", win.free_plot.figure.axes[0].get_title())
+
+            # Beamforming with no station entered and dt resolved from samplerate_in_use=50 Hz
+            dt, dx = win._resolve_spatial_dt_dx()
+            self.assertAlmostEqual(dt, 0.02, places=9)
+            self.assertAlmostEqual(dx, 2.0, places=9)
+
+            nrec, nt = 31, 400
+            t = np.arange(nt) * dt
+            x = np.arange(nrec - 1) * dx
+            cc_rows = np.array([np.sin(2 * np.pi * 8.0 * (t - xi / 300.0)) for xi in x], dtype=float)
+            row0_spike = 20.0 * np.cos(2 * np.pi * 5.0 * t)[None, :]
+            win.cc_data = [np.vstack((row0_spike, cc_rows))]
+
+            idx_bf = win.free_plot.analysis_combo.findData("beamforming")
+            win.free_plot.analysis_combo.setCurrentIndex(idx_bf)
+            win.FKdata()
+            self.assertIsNotNone(getattr(win.free_plot, "_beamforming_cache", None))
+            self.assertIn("Ch 400", win.free_plot.figure.axes[0].get_title())
+        finally:
+            win.close()
+            sys.stdout = orig_stdout
+            sys.stderr = orig_stderr
+
+    def test_sensitivity_kernel_conservation_laws_and_beamforming_physics(self):
+        import time
+        from dispy.main import InteractiveFreePlot
+
+        fp = InteractiveFreePlot()
+        thk = np.full(10, 0.0085, dtype=float)
+        vs = np.linspace(0.22, 0.78, 10)
+        vp = vs * 1.73
+        rho = 0.54 * vp + 0.25
+
+        t0 = time.perf_counter()
+        k_d = fp._srfker96_local("thickness", thk, vp, vs, rho, period=0.125, mode=0)
+        k_vp = fp._srfker96_local("vp", thk, vp, vs, rho, period=0.125, mode=0)
+        k_vs = fp._srfker96_local("vs", thk, vp, vs, rho, period=0.125, mode=0)
+        k_rho = fp._srfker96_local("rho", thk, vp, vs, rho, period=0.125, mode=0)
+        self.assertLess(time.perf_counter() - t0, 0.5)
+        self.assertEqual(k_d[-1], 0.0)
+        self.assertLess(abs(float(np.sum(k_d + k_vp + k_vs)) - 1.0), 0.01)
+        self.assertLess(abs(float(np.sum(k_rho))), 0.01)
+
+        dt, dx, nt, nrec = 0.02, 2.0, 500, 40
+        t = np.arange(nt) * dt
+        x = np.arange(nrec) * dx
+        for target_v in (300.0, -300.0):
+            wave = np.sum(
+                [np.sin(2 * np.pi * f * (t[None, :] - x[:, None] / target_v)) for f in (6.0, 9.0, 12.0)],
+                axis=0,
+            )
+            res = fp.compute_beamforming_spectrum(
+                wave, dt=dt, dx=dx, disp_params_like={"fmin": 2.0, "fmax": 18.0, "vmin": 150.0, "vmax": 800.0}
+            )
+            self.assertAlmostEqual(float(np.max(res["power"])), 1.0, places=6)
+            self.assertEqual(np.sign(res["peak_velocity"]), np.sign(target_v))
+            self.assertLess(abs(abs(res["peak_velocity"]) - abs(target_v)) / abs(target_v), 0.05)
+
 
 if __name__ == "__main__":
     unittest.main()
