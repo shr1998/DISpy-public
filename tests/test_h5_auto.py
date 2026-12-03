@@ -1,13 +1,23 @@
+import random
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 import h5py
 import numpy as np
 
 from dispy.h5_auto import (
-    read_h5_params, resolve_h5_config_paths, resolve_h5_files, validate_h5_sampling, validate_h5_spacing,
+    find_data_struct,
+    read_h5_data,
+    read_h5_params,
+    resolve_h5_config_paths,
+    resolve_h5_files,
+    scan_h5,
+    validate_h5_sampling,
+    validate_h5_spacing,
 )
+from dispy.utillis_new_gpu import cut_cal_data
 
 
 class H5InputTests(unittest.TestCase):
@@ -129,6 +139,330 @@ class H5InputTests(unittest.TestCase):
         params = {"datatype": "H5", "data_path": self.path.name}
         resolve_h5_config_paths(params, self.base / "config.yaml")
         self.assertEqual(resolve_h5_files(params["data_path"]), [str(self.path.resolve())])
+
+
+class H5RandomizedFuzzTests(unittest.TestCase):
+    SEED = 20261203
+
+    @staticmethod
+    def _write_minimal_h5(path: Path, shape=(40, 4), dtype=np.float32, dataset_name="Wave/Signal"):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with h5py.File(path, "w") as handle:
+            handle.create_dataset(dataset_name, data=np.zeros(shape, dtype=dtype))
+
+    def test_randomized_directory_and_glob_discovery(self):
+        rng = random.Random(self.SEED)
+        dir_tokens = [
+            "plain_dir",
+            "with spaces/sub dir",
+            "中文目录/测试数据",
+            "bracket_dir[0]/run[1]",
+            "parens_(2022)/v1.2",
+            "deep/a/b/c",
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for idx in range(60):
+                case_root = root / f"case_{idx:02d}"
+                chosen = rng.choice(dir_tokens)
+                target_dir = case_root / chosen
+                target_dir.mkdir(parents=True, exist_ok=True)
+
+                stem = f"rec_{rng.randint(10, 99)}"
+                valid_names = [
+                    f"{stem}_01.h5",
+                    f"{stem}_02.hdf5",
+                    f"Raw[0]_{stem}.H5",
+                    f"ALT_{stem}.HDF5",
+                ]
+                for name in valid_names:
+                    self._write_minimal_h5(target_dir / name)
+
+                # Decoys that must never be matched as HDF5 signal files
+                (target_dir / "notes.txt").write_text("decoy", encoding="utf-8")
+                (target_dir / "table.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+                (target_dir / "stream.tdms").write_bytes(b"TDSm")
+                (target_dir / "dir_named_like_file.h5").mkdir(exist_ok=True)
+
+                expected_all = sorted(str((target_dir / n).resolve()) for n in valid_names)
+                self.assertEqual(resolve_h5_files(str(target_dir)), expected_all)
+
+                # Directory + pattern variants (leading slash/dot/whitespace, wildcards)
+                for pat in ("*", "./*.h5", "/*.h5", " *.hdf5 "):
+                    matched = resolve_h5_files(str(target_dir), pat)
+                    self.assertTrue(len(matched) >= 2, f"Pattern {pat!r} failed on {target_dir}")
+                    for m in matched:
+                        self.assertIn(m, expected_all)
+
+                # Direct glob string even when ancestor directories contain [0]/[1]
+                glob_matched = resolve_h5_files(str(target_dir / f"{stem}_*.h5"))
+                self.assertIn(str((target_dir / f"{stem}_01.h5").resolve()), glob_matched)
+
+                # Literal file with brackets in filename and/or parent folder
+                bracket_file = target_dir / f"Raw[0]_{stem}.H5"
+                self.assertEqual(resolve_h5_files(str(bracket_file)), [str(bracket_file.resolve())])
+
+                # Nested recursive glob both via pattern and via inline path/**
+                nested_dir = target_dir / "day_a" / "hour_01"
+                self._write_minimal_h5(nested_dir / "sub_rec.h5")
+                rec_from_pat = resolve_h5_files(str(target_dir), "**/*.h5")
+                self.assertIn(str((nested_dir / "sub_rec.h5").resolve()), rec_from_pat)
+                rec_from_raw = resolve_h5_files(str(target_dir / "**" / "*.h5"))
+                self.assertIn(str((nested_dir / "sub_rec.h5").resolve()), rec_from_raw)
+
+                # Config-relative resolution with ../ and whitespace
+                cfg_dir = case_root / "cfg"
+                cfg_dir.mkdir(exist_ok=True)
+                cfg_path = cfg_dir / "run.yaml"
+                cfg_path.write_text("datatype: H5\n", encoding="utf-8")
+                params = {"datatype": "HDF5", "data_path": f" ../{chosen} ", "example_path": ""}
+                resolve_h5_config_paths(params, cfg_path)
+                self.assertEqual(resolve_h5_files(params["data_path"]), expected_all)
+
+            empty_dir = root / "empty_only_decoys"
+            empty_dir.mkdir()
+            (empty_dir / "readme.txt").write_text("no h5 here", encoding="utf-8")
+            with self.assertRaises(FileNotFoundError):
+                resolve_h5_files(str(empty_dir))
+            with self.assertRaises(FileNotFoundError):
+                resolve_h5_files("")
+
+    def test_randomized_h5_structure_discovery(self):
+        rng = random.Random(self.SEED + 1)
+        group_tokens = ["Acquisition", "Raw[0]", "Recording", "DAS", "Site_A", "Fiber", "Block1", "Zone"]
+        ds_tokens = ["RawData", "Wavefield", "Acoustic", "StrainRate", "Traces", "Signal", "Matrix"]
+        dtypes = [np.float32, np.float64, np.int16, np.int32, np.uint16]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for idx in range(120):
+                p = root / f"struct_{idx:03d}.h5"
+                depth = rng.randint(0, 4)
+                if depth == 0:
+                    full_ds = rng.choice(ds_tokens)
+                else:
+                    # Avoid accidental exact classic path unless intentionally testing random path
+                    parts = [rng.choice(group_tokens) for _ in range(depth)]
+                    ds_leaf = rng.choice(ds_tokens)
+                    full_ds = "/".join(parts + [ds_leaf])
+
+                nt = rng.choice([250, 600, 1000])
+                nch = rng.choice([12, 24, 48])
+                dtype = rng.choice(dtypes)
+                arr = np.arange(nt * nch, dtype=np.float32).reshape(nt, nch).astype(dtype)
+
+                with h5py.File(p, "w") as handle:
+                    handle.create_dataset(full_ds, data=arr)
+                    # Add hostile decoy datasets
+                    handle.create_dataset("Cube/RawData", data=np.zeros((8, 8, 8), dtype=np.float32))
+                    handle.create_dataset("Broken/RawData", data=np.zeros((0, nch), dtype=np.float32))
+                    handle.create_dataset("Meta/raw_data_header", data=np.zeros((1, 64), dtype=np.float32))
+                    handle.create_dataset("Meta/das_raw_data_mask", data=np.ones((2, 4), dtype=np.int32))
+                    handle.create_dataset("Spec/FFT_Data", data=np.zeros((nt, nch), dtype=np.complex64))
+                    handle.create_dataset("Aux/ChannelCoords", data=np.arange(nch, dtype=np.float64))
+                    handle.create_dataset("Aux/ActiveFlags", data=np.ones((4, 4), dtype=bool))
+                    handle.create_dataset("Aux/Notes", data=np.array([b"meta", b"note"]))
+                    handle.create_dataset("ScalarVersion", data=1)
+                    if idx % 5 == 0 and full_ds != "Acquisition/Raw[0]/RawData":
+                        # 1D degenerate classic dataset should be skipped in favor of real 2D signal
+                        handle.create_dataset("Acquisition/Raw[0]/RawData", data=np.zeros((50,), dtype=np.float32))
+                    if idx % 7 == 0:
+                        handle["BrokenSoftLink"] = h5py.SoftLink("/Missing/Target")
+
+                detected = find_data_struct(p)
+                self.assertEqual(detected, full_ds, f"Case {idx} failed: got {detected!r}, expected {full_ds!r}")
+                self.assertEqual(find_data_struct(p, preferred=f"/{full_ds}"), full_ds)
+
+                datasets, _attrs = scan_h5(p)
+                self.assertIn(full_ds, datasets)
+                data_t, resolved = read_h5_data(p, transpose=True)
+                self.assertEqual(resolved, full_ds)
+                self.assertEqual(data_t.shape, (nch, nt))
+
+            # File without any valid 2D real numeric dataset returns None
+            only_decoys = root / "only_decoys.h5"
+            with h5py.File(only_decoys, "w") as handle:
+                handle.create_dataset("Cube/RawData", data=np.zeros((4, 4, 4), dtype=np.float32))
+                handle.create_dataset("Spec/FFT_Data", data=np.zeros((20, 8), dtype=np.complex64))
+                handle.create_dataset("Empty/RawData", data=np.zeros((0, 8), dtype=np.float32))
+            self.assertIsNone(find_data_struct(only_decoys))
+
+    def test_randomized_metadata_attrs_and_sample_clocks(self):
+        rng = random.Random(self.SEED + 2)
+        rate_attrs = [
+            "OutputDataRate",
+            "SampleRate",
+            "sample_rate",
+            "SamplingFrequency",
+            "fs",
+            "SamplingRate[Hz]",
+            "SampleRate(kHz)",
+            "fs_kHz",
+        ]
+        dr_attrs = [
+            "SpatialSamplingInterval",
+            "channel_spacing",
+            "dx",
+            "dr",
+            "dx[cm]",
+            "channel_spacing(mm)",
+            "dr_m",
+        ]
+        ts_pairs = [
+            ("2022-03-25T00:00:00Z", "2022-03-25T00:00:10Z", 10.0),
+            ("2022-03-25T08:00:00+08:00", "2022-03-25T08:00:10+08:00", 10.0),
+            ("2022-03-25T00:00:00.500000Z", "2022-03-25T00:00:10.500000Z", 10.0),
+            ("20220325000000", "20220325000010", 10.0),
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for idx in range(100):
+                p = root / f"meta_{idx:03d}.h5"
+                grp_parts = [rng.choice(["Acq2", "Recording", "Project", "DAS", "Line1"]) for _ in range(rng.randint(1, 3))]
+                ds_name = rng.choice(["Wavefield", "Acoustic", "Traces", "Strain"])
+                full_ds = "/".join(grp_parts + [ds_name])
+
+                fs_true = rng.choice([50.0, 100.0, 200.0, 500.0, 1000.0])
+                dr_true = rng.choice([1.0, 2.0, 4.0, 8.18, 10.0])
+                duration = 10.0
+                nt = int(round(fs_true * duration))
+                nch = 8
+                t_start, t_end, _ = rng.choice(ts_pairs)
+
+                with h5py.File(p, "w") as handle:
+                    ds = handle.create_dataset(full_ds, data=np.zeros((nt, nch), dtype=np.float32))
+                    owners = [handle]
+                    cur = ""
+                    for part in grp_parts:
+                        cur = f"{cur}/{part}" if cur else part
+                        owners.append(handle[cur])
+                    owners.append(ds)
+
+                    r_owner = rng.choice(owners)
+                    r_key = rng.choice(rate_attrs)
+                    r_num = fs_true / 1000.0 if "khz" in r_key.lower() else fs_true
+                    r_enc = rng.choice(["float", "str", "bytes", "arr1"])
+                    if r_enc == "str":
+                        r_val = f" {r_num} "
+                    elif r_enc == "bytes":
+                        r_val = str(r_num).encode()
+                    elif r_enc == "arr1":
+                        r_val = np.array([r_num])
+                    else:
+                        r_val = r_num
+                    r_owner.attrs[r_key] = r_val
+
+                    # Non-finite decoy at root should be ignored cleanly when a valid candidate exists
+                    if idx % 3 == 0:
+                        handle.attrs["SampleRate"] = float("nan")
+
+                    d_owner = rng.choice(owners)
+                    d_key = rng.choice(dr_attrs)
+                    if "cm" in d_key.lower():
+                        d_val = dr_true * 100.0
+                    elif "mm" in d_key.lower():
+                        d_val = dr_true * 1000.0
+                    else:
+                        d_val = dr_true
+                    d_owner.attrs[d_key] = d_val
+
+                    t_owner = rng.choice(owners)
+                    t_owner.attrs["StartTime"] = t_start
+                    t_owner.attrs["EndTime"] = t_end
+
+                    # Sibling group whose prefix may resemble grp_parts[0] must not pollute scope
+                    sib = handle.create_group("Acq")
+                    sib.attrs["SampleRate"] = 9999.0
+                    sib.attrs["dr"] = 777.0
+
+                    # Periodically test sample-clock time dataset in ms/us/ns
+                    if idx % 4 == 0:
+                        scale = rng.choice([1_000, 1_000_000, 1_000_000_000])
+                        step = int(round(scale / fs_true))
+                        t0 = int(1_650_000_000 * scale)
+                        clk_dtype = rng.choice([np.int64, np.uint64])
+                        ticks = (t0 + np.arange(nt, dtype=np.int64) * step).astype(clk_dtype)
+                        handle.create_dataset(f"{full_ds}Time", data=ticks)
+
+                meta = read_h5_params(p)
+                self.assertEqual(meta.get("data_struct"), full_ds)
+                self.assertAlmostEqual(meta.get("samplerate", -1.0), fs_true, places=5)
+                self.assertAlmostEqual(meta.get("dr", -1.0), dr_true, places=5)
+                self.assertAlmostEqual(meta.get("time_len", -1.0), duration, places=5)
+
+                # Empty/None user params must fall back cleanly to inferred H5 metadata
+                blank_params = {"samplerate": "", "time_len": None, "dr": " "}
+                self.assertAlmostEqual(validate_h5_sampling(blank_params, meta, nt), fs_true, places=5)
+                self.assertAlmostEqual(validate_h5_spacing(blank_params, meta), dr_true, places=5)
+
+    def test_randomized_end_to_end_cut_cal_data_loading(self):
+        rng = np.random.default_rng(self.SEED + 3)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "现场数据[0]" / "Run (2022)"
+            out_dir = root / "output_ncf"
+            data_dir.mkdir(parents=True)
+            out_dir.mkdir(parents=True)
+
+            fs = 100.0
+            duration = 4.0
+            nt = int(fs * duration)
+            nch = 8
+
+            for i in range(2):
+                h5_path = data_dir / f"vendor_rec_{i:02d}.h5"
+                with h5py.File(h5_path, "w") as handle:
+                    handle.create_dataset("Cube/RawData", data=np.zeros((4, 4, 4), dtype=np.float32))
+                    handle.create_dataset("Meta/das_raw_data_mask", data=np.ones((2, 2), dtype=np.int32))
+                    wf = handle.create_dataset(
+                        "Field[0]/Fiber/AcousticSignal",
+                        data=rng.standard_normal((nt, nch)).astype(np.float32),
+                    )
+                    wf.attrs["Waveform Sampling Rate [kHz]"] = 0.1
+                    wf.attrs["Channel_Spacing_mm"] = 2000.0
+                    wf.attrs["start_time"] = f"2022-03-25T00:00:0{i * 4}Z"
+                    wf.attrs["end_time"] = f"2022-03-25T00:00:0{i * 4 + 4}Z"
+            (data_dir / "ignore_me.txt").write_text("decoy", encoding="utf-8")
+
+            params = {
+                "datatype": "H5",
+                "data_path": str(data_dir),
+                "files_jug": "mul",
+                "shape": "*.h5",
+                "outputdir": str(out_dir),
+                "samplerate": None,
+                "samplerate_in_use": "",
+                "time_len": "",
+                "dr": None,
+                "delta": 1.0 / fs,
+                "cc_len": 2,
+                "time_step": 2,
+                "time_range": 1,
+                "step": 2,
+                "c_range": 4,
+                "freqmin": 2.0,
+                "freqmax": 20.0,
+                "freq_norm": "rma",
+                "smooth_N": 3,
+                "substack": True,
+                "whole_array": False,
+                "meta_flag": False,
+                "files_num": 2,
+                "STA": False,
+            }
+
+            with patch("dispy.utillis_new_gpu.get_memory", return_value=512):
+                ncf = cut_cal_data(params, Mock(), Mock(), Mock(), Mock(), Mock(), lambda: True)
+
+            self.assertEqual(params["samplerate"], 100.0)
+            self.assertEqual(params["dr"], 2.0)
+            self.assertEqual(params["time_len"], 4.0)
+            self.assertEqual(ncf.ndim, 3)
+            self.assertGreater(ncf.shape[0], 0)
+            self.assertEqual(ncf.shape[1], params["c_range"] + 1)
+            self.assertTrue(np.all(np.isfinite(ncf)))
+            self.assertTrue((out_dir / "NCF" / "cc2.h5").is_file())
 
 
 if __name__ == "__main__":
