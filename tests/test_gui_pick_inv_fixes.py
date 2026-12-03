@@ -323,6 +323,125 @@ class TestGuiPickAndInvFixes(unittest.TestCase):
         self.assertEqual(finished, [0])
         self.assertEqual(len(errored), 1)
 
+    def test_pick_window_vertical_resize_expands_canvases(self):
+        E_all = np.zeros((1, 32, 48), dtype=np.float32)
+        extent = [2.0, 20.0, 150.0, 800.0]
+        p_win = pick_Window({"b_ch": 400, "step": 10, "range": [0, 10]}, {}, (E_all, extent), lambda _pts: None)
+        try:
+            self.assertGreaterEqual(p_win.gridLayout.rowStretch(0), 1)
+            p_win.show()
+            p_win.resize(700, 450)
+            self.app.processEvents()
+            h_small = (p_win.dispshow.height(), p_win.dispshow_2.height())
+
+            p_win.resize(1400, 900)
+            self.app.processEvents()
+            h_large = (p_win.dispshow.height(), p_win.dispshow_2.height())
+
+            self.assertGreater(h_large[0], h_small[0] + 200)
+            self.assertGreater(h_large[1], h_small[1] + 200)
+        finally:
+            p_win.close()
+
+    def test_interactive_disp_plot_uses_mode_colors_matching_legend(self):
+        E_all = np.random.default_rng(3).random((1, 40, 40)).astype(np.float32)
+        extent = [2.0, 20.0, 150.0, 800.0]
+        c0 = np.array([[4.0, 350.0], [8.0, 280.0], [12.0, 240.0]])
+        c1 = np.array([[6.0, 560.0], [10.0, 470.0], [14.0, 410.0]])
+        combined = np.vstack((c0, c1))
+        plot = InteractiveDispPlot(show_pick_controls=False)
+        plot.plot(E_all, {"400": combined}, 0, {"b_ch": 400, "step": 10, "range": [0, 10]}, extent, curves=[c0, c1])
+        self.assertIsNotNone(plot.scatter)
+        fcs = plot.scatter.get_facecolors()
+        self.assertEqual(len(fcs), len(combined))
+        # Mode dots must match the colored mode lines rather than all white.
+        self.assertFalse(np.allclose(fcs[:, :3], 1.0))
+        unique_colors = np.unique(np.round(fcs[:, :3], 3), axis=0)
+        self.assertEqual(len(unique_colors), 2)
+
+    def test_gsurf96_bounded_and_multithread_safe_after_warmup(self):
+        import concurrent.futures
+        import time
+        from dispy.ls_inv import _warmup_surf96_safe
+
+        _warmup_surf96_safe()
+        t_desc = 1.0 / np.linspace(2.0, 25.0, 100)
+        t_asc = np.sort(t_desc)
+        d = np.full(10, 0.0085, dtype=np.float64)
+        vs = np.linspace(0.22, 0.78, 10)
+        vp = vs * 1.73
+        rho = 0.54 * vp + 0.25
+
+        t0 = time.perf_counter()
+        for t_grid in (t_asc, t_desc):
+            for m in (0, 1, 2):
+                c = surf96(t_grid, d, vp, vs, rho, mode=m, itype=0)
+                self.assertEqual(len(c), len(t_grid))
+        self.assertLess(time.perf_counter() - t0, 5.0)
+
+        def _worker(k):
+            return surf96(t_asc, d, vp, vs * (1.0 + 0.001 * k), rho, mode=0, itype=0)
+
+        seq = [_worker(k) for k in range(4)]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+            par = list(ex.map(_worker, range(4)))
+        for s_arr, p_arr in zip(seq, par):
+            np.testing.assert_allclose(s_arr, p_arr, rtol=1e-12, atol=1e-12)
+
+    def test_inv_window_ls_uses_multiple_workers_and_ascending_tlist(self):
+        thickness = np.array([0.006, 0.010, 0.014], dtype=float)
+        vs = np.array([0.22, 0.36, 0.55], dtype=float)
+        vp = vs * 1.85
+        rho = np.array([1.75, 1.90, 2.05], dtype=float)
+        freqs = np.linspace(4.0, 20.0, 14)
+        c_kms = surf96(np.sort(1.0 / freqs), thickness, vp, vs, rho, mode=0, itype=0, ifunc=2)
+        disp_curve = np.column_stack((freqs, c_kms * 1000.0))
+
+        params = _ensure_default_inv_params(
+            {
+                "ls": True,
+                "ls_workers": 4,
+                "inv_object": "vs",
+                "fmin": 2.0,
+                "fmax": 25.0,
+                "vmin": 150.0,
+                "vmax": 800.0,
+                "init_model_depth": 30.0,
+                "step": 1,
+                "step_size": 2,
+                "mc_rounds": 1,
+                "lr": 0.2,
+                "gamma": 0.5,
+                "disp_resample_points": 12,
+                "cpu_only": True,
+            }
+        )
+        disp_dict = {str(400 + i): disp_curve.copy() for i in range(6)}
+        inv_win = inv_Window(params, disp_dict, lambda _m: None, lambda _p: None)
+        try:
+            self.assertTrue(np.all(np.diff(inv_win.t_list) > 0))
+            launched_ids = []
+            dummy_threads = []
+
+            def _fake_start():
+                tid = inv_win.task_id
+                launched_ids.append(tid)
+                t = type("DummyT", (), {"_inv_task_id": tid, "isRunning": staticmethod(lambda: True)})()
+                dummy_threads.append(t)
+                inv_win.active_threads.append(t)
+                inv_win.task_id += 1
+
+            with patch.object(inv_win, "start_new_task", side_effect=_fake_start):
+                with patch("dispy.main._warmup_surf96_safe"):
+                    inv_win.disp_inv()
+            self.assertEqual(inv_win.max_threads, 4)
+            self.assertEqual(launched_ids, [0, 1, 2, 3])
+            inv_win.active_threads.clear()
+            if hasattr(inv_win, "timer") and inv_win.timer.isActive():
+                inv_win.timer.stop()
+        finally:
+            inv_win.close()
+
 
 if __name__ == "__main__":
     unittest.main()
