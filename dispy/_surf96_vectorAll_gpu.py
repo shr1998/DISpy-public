@@ -18,7 +18,9 @@ The code has been adapted and optimized for Numba.
     U. S. A.
 
 ..
-    PyTorch tensor adaptation for forward calculation and inversion.
+    rewrite by liufeng ustc
+    liufeng2317@mail.ustc.edu.cn
+    version of tensor(pytorch) for forward calculation and inversion
 """
 import numpy as np
 import torch
@@ -52,9 +54,9 @@ def normc_vector(ee):
     return ee, ex
 
 
-def dnka_vector(wvno2, gam, gammk, rho, a0, cpcq, cpy, cpz, cqw, cqx, xy, xz, wy, wz, ca):
+def dnka_vector(wvno2, gam, gammk, rho, a0, cpcq, cpy, cpz, cqw, cqx, xy, xz, wy, wz, ca=None):
     """
-    Dunkin's matrix.
+    Dunkin's matrix constructed branchlessly with torch.stack (autograd-safe).
     """
     gamm1 = gam - 1.0
     twgm1 = gam + gamm1
@@ -64,116 +66,71 @@ def dnka_vector(wvno2, gam, gammk, rho, a0, cpcq, cpy, cpz, cqw, cqx, xy, xz, wy
     rho2 = rho * rho
     a0pq = a0 - cpcq
     t = -2.0 * wvno2
-    ca = torch.zeros_like(ca)
 
-    ca[:, :, 0, 0] = cpcq - 2.0 * gmgm1 * a0pq - gmgmk * xz - wvno2 * gm1sq * wy
-    ca[:, :, 0, 1] = (wvno2 * cpy - cqx) / rho
-    ca[:, :, 0, 2] = -(twgm1 * a0pq + gammk * xz + wvno2 * gamm1 * wy) / rho
-    ca[:, :, 0, 3] = (cpz - wvno2 * cqw) / rho
-    ca[:, :, 0, 4] = -(2.0 * wvno2 * a0pq + xz + wvno2 * wvno2 * wy) / rho2
+    c00 = cpcq - 2.0 * gmgm1 * a0pq - gmgmk * xz - wvno2 * gm1sq * wy
+    c01 = (wvno2 * cpy - cqx) / rho
+    c02 = -(twgm1 * a0pq + gammk * xz + wvno2 * gamm1 * wy) / rho
+    c03 = (cpz - wvno2 * cqw) / rho
+    c04 = -(2.0 * wvno2 * a0pq + xz + wvno2 * wvno2 * wy) / rho2
 
-    ca[:, :, 1, 0] = (gmgmk * cpz - gm1sq * cqw) * rho
-    ca[:, :, 1, 1] = cpcq
-    ca[:, :, 1, 2] = gammk * cpz - gamm1 * cqw
-    ca[:, :, 1, 3] = -wz
-    ca[:, :, 1, 4] = (cpz - wvno2 * cqw) / rho
+    c10 = (gmgmk * cpz - gm1sq * cqw) * rho
+    c12 = gammk * cpz - gamm1 * cqw
 
-    ca[:, :, 3, 0] = (gm1sq * cpy - gmgmk * cqx) * rho
-    ca[:, :, 3, 1] = -xy
-    ca[:, :, 3, 2] = gamm1 * cpy - gammk * cqx
-    ca[:, :, 3, 3] = cpcq
-    ca[:, :, 3, 4] = (wvno2 * cpy - cqx) / rho
+    c30 = (gm1sq * cpy - gmgmk * cqx) * rho
+    c32 = gamm1 * cpy - gammk * cqx
 
-    ca[:, :, 4, 0] = (
-            -(2.0 * gmgmk * gm1sq * a0pq + gmgmk * gmgmk * xz + gm1sq * gm1sq * wy) * rho2
-    )
-    ca[:, :, 4, 1] = (gm1sq * cpy - gmgmk * cqx) * rho
-    ca[:, :, 4, 2] = (
-            -(gammk * gamm1 * twgm1 * a0pq + gam * gammk * gammk * xz + gamm1 * gm1sq * wy)
-            * rho
-    )
-    ca[:, :, 4, 3] = (gmgmk * cpz - gm1sq * cqw) * rho
-    ca[:, :, 4, 4] = cpcq - 2.0 * gmgm1 * a0pq - gmgmk * xz - wvno2 * gm1sq * wy
+    c40 = -(2.0 * gmgmk * gm1sq * a0pq + gmgmk * gmgmk * xz + gm1sq * gm1sq * wy) * rho2
+    c42 = -(gammk * gamm1 * twgm1 * a0pq + gam * gammk * gammk * xz + gamm1 * gm1sq * wy) * rho
 
-    ca[:, :, 2, 0] = t * (-(gammk * gamm1 * twgm1 * a0pq + gam * gammk * gammk * xz + gamm1 * gm1sq * wy) * rho)
-    ca[:, :, 2, 1] = t * (gamm1 * cpy - gammk * cqx)
-    ca[:, :, 2, 2] = a0 + 2.0 * (cpcq - ca[:, :, 0, 0])
-    ca[:, :, 2, 3] = t * (gammk * cpz - gamm1 * cqw)
-    ca[:, :, 2, 4] = t * (-(twgm1 * a0pq + gammk * xz + wvno2 * gamm1 * wy) / rho)
-    return ca
+    r0 = torch.stack([c00, c01, c02, c03, c04], dim=-1)
+    r1 = torch.stack([c10, cpcq, c12, -wz, c03], dim=-1)
+    r2 = torch.stack([t * c42, t * c32, a0 + 2.0 * (cpcq - c00), t * c12, t * c02], dim=-1)
+    r3 = torch.stack([c30, -xy, c32, cpcq, c01], dim=-1)
+    r4 = torch.stack([c40, c30, c42, c10, c00], dim=-1)
+    return torch.stack([r0, r1, r2, r3, r4], dim=-2)
 
 
 def var_vector(p, q, ra, rb, wvno, xka, xkb, dpth):
     """
-    Find variables cosP, cosQ, sinP, sinQ...
-    
+    Find variables cosP, cosQ, sinP, sinQ without boolean-mask indexing
+    (eliminates GPU-CPU synchronization stalls during CUDA execution).
     """
-    # Examine P-wave eigenfunctions
-    # Checking whether c > vp, c = vp or c < vp
-    pex = torch.zeros_like(wvno)
-    fac = torch.zeros_like(wvno)
-    sinp = torch.zeros_like(wvno)
-    w = torch.zeros_like(wvno)
-    x = torch.zeros_like(wvno)
-    cosp = torch.zeros_like(wvno)
-    # wvno < xka
-    mask = wvno < xka
-    sinp[mask] = torch.sin(p[mask])
-    w[mask] = sinp[mask] / ra[mask]
-    x[mask] = -ra[mask] * sinp[mask]
-    cosp[mask] = torch.cos(p[mask])
+    lt_a = wvno < xka
+    gt_a = wvno > xka
+    safe_ra = torch.where(ra > 1.0e-12, ra, torch.ones_like(ra))
+    sinp_lt = torch.sin(p)
+    cosp_lt = torch.cos(p)
+    fac_a = torch.where(
+        gt_a & (p < 16.0),
+        torch.exp(-2.0 * torch.clamp(p, max=16.0)),
+        torch.zeros_like(p),
+    )
+    cosp_gt = 0.5 * (1.0 + fac_a)
+    sinp_gt = 0.5 * (1.0 - fac_a)
+    pex = torch.where(gt_a, p, torch.zeros_like(p))
+    cosp = torch.where(lt_a, cosp_lt, torch.where(gt_a, cosp_gt, torch.ones_like(p)))
+    w = torch.where(lt_a, sinp_lt / safe_ra, torch.where(gt_a, sinp_gt / safe_ra, dpth))
+    x = torch.where(lt_a, -ra * sinp_lt, torch.where(gt_a, ra * sinp_gt, torch.zeros_like(p)))
 
-    # wvno > xka
-    mask = wvno > xka
-    pex[mask] = p[mask]
-    mask1 = (wvno > xka) & (p < 16.0)
-    fac[mask1] = torch.exp(-2.0 * p[mask1])
-    cosp[mask] = (1.0 + fac[mask]) * 0.5
-    sinp[mask] = (1.0 - fac[mask]) * 0.5
-    w[mask] = sinp[mask] / ra[mask]
-    x[mask] = ra[mask] * sinp[mask]
+    lt_b = wvno < xkb
+    gt_b = wvno > xkb
+    safe_rb = torch.where(rb > 1.0e-12, rb, torch.ones_like(rb))
+    sinq_lt = torch.sin(q)
+    cosq_lt = torch.cos(q)
+    fac_b = torch.where(
+        gt_b & (q < 16.0),
+        torch.exp(-2.0 * torch.clamp(q, max=16.0)),
+        torch.zeros_like(q),
+    )
+    cosq_gt = 0.5 * (1.0 + fac_b)
+    sinq_gt = 0.5 * (1.0 - fac_b)
+    sex = torch.where(gt_b, q, torch.zeros_like(q))
+    cosq = torch.where(lt_b, cosq_lt, torch.where(gt_b, cosq_gt, torch.ones_like(q)))
+    y = torch.where(lt_b, sinq_lt / safe_rb, torch.where(gt_b, sinq_gt / safe_rb, dpth))
+    z = torch.where(lt_b, -rb * sinq_lt, torch.where(gt_b, rb * sinq_gt, torch.zeros_like(q)))
 
-    # wvno = xka
-    mask = wvno == xka
-    cosp[mask] = 1.0
-    w[mask] = dpth[mask]
-    x[mask] = 0.0
-
-    # Examine S-wave eigenfunctions
-    # Checking whether c > vs, c = vs or c < vs
-    sex = torch.zeros_like(wvno)
-    fac = torch.zeros_like(wvno)
-    sinq = torch.zeros_like(wvno)
-    y = torch.zeros_like(wvno)
-    z = torch.zeros_like(wvno)
-    cosq = torch.zeros_like(wvno)
-    # wvno < xkb
-    mask = wvno < xkb
-    sinq[mask] = torch.sin(q[mask])
-    y[mask] = sinq[mask] / rb[mask]
-    z[mask] = -rb[mask] * sinq[mask]
-    cosq[mask] = torch.cos(q[mask])
-
-    # wvno > xkb
-    mask = wvno > xkb
-    sex[mask] = q[mask]
-    mask1 = (wvno > xkb) & (q < 16.0)  # 同时满足wvno>xkb和q<16.0的条件
-    fac[mask1] = torch.exp(-2.0 * q[mask1])
-    cosq[mask] = (1.0 + fac[mask]) * 0.5
-    sinq[mask] = (1.0 - fac[mask]) * 0.5
-    y[mask] = sinq[mask] / rb[mask]
-    z[mask] = rb[mask] * sinq[mask]
-
-    # wvno = xkb
-    mask = wvno == xkb
-    cosq[mask] = 1.0
-    y[mask] = dpth[mask]
-    z[mask] = 0.0
-
-    # Form eigenfunction products for use with compound matrices
-    a0 = torch.zeros_like(wvno)
     exa = pex + sex
-    a0[exa < 60.0] = torch.exp(-exa[exa < 60.0])
+    a0 = torch.where(exa < 60.0, torch.exp(-torch.clamp(exa, max=60.0)), torch.zeros_like(exa))
     cpcq = cosp * cosq
     cpy = cosp * y
     cpz = cosp * z
@@ -184,42 +141,19 @@ def var_vector(p, q, ra, rb, wvno, xka, xkb, dpth):
     wy = w * y
     wz = w * z
 
-    # the behind is not using for calculate the parameter which will change the parameter when gradients backpropagation,you can't uncommond it.
-    # fac = torch.zeros_like(wvno)
-    # qmp = sex - pex
-    # fac[qmp>-40.0] = torch.exp(qmp[qmp>-40.0])
-    # cosq *= fac
-    # y *= fac
-    # z *= fac
-
     return w, cosp, a0, cpcq, cpy, cpz, cqw, cqx, xy, xz, wy, wz
 
 
-def dltar_vector(vc, t, d, alpha, beta, rho, ifunc, llw, device="cpu"):
+def dltar_vector(vc, t, d, alpha, beta, rho, ifunc, llw, device="cpu", normalize=True):
     """
     Select Rayleigh or Love wave period equation.
-    ----------
-    input: 
-        vc: phase velocity list of observation : 1D list
-        t : period list of observation : 1D list
-        d : the thickness : 1D list
-        alpha : vp : 1D list
-        beta : vs : 1D list
-        rho : density : 1D list
-        ifunc : using witch method to calcualte
-            1 : calculate the love wave disperation curve
-            2 : using dunkin's matrix to calcualte the rayleigh wave's disperation curve
-            other : using fast_delta method to calculate the rayleigh wave's disperation curve
-        llw : sign for mark contain water layer or not : 
-            0 : contain water layer
-            other : not contain water layer
     """
     if ifunc == 1:
-        return dltar1_vector(vc, t, d, alpha, beta, rho, llw, device)
+        return dltar1_vector(vc, t, d, alpha, beta, rho, llw)
     elif ifunc == 2:
-        return dltar4_vector(vc, t, d, alpha, beta, rho, llw, device)
+        return dltar4_vector(vc, t, d, alpha, beta, rho, llw, device=device, normalize=normalize)
     else:
-        return fast_delta_vector(vc, t, d, alpha, beta, rho, llw, device)
+        return fast_delta_vector(vc, t, d, alpha, beta, rho, llw)
 
 
 def dltar1_vector(vc, t, d, alpha, beta, rho, llw):
@@ -306,102 +240,94 @@ def dltar1_vector(vc, t, d, alpha, beta, rho, llw):
     return e1
 
 
-def dltar4_vector(pvs_lists, t_lists, d, alpha, beta, rho, llw=1, device="cpu"):
-    """
-    Rayleigh-wave period equation.
-    ----------
-    input: 
-        vc: phase velocity list of observation : 1D list
-        t : period list of observation : 1D list
-        d : the thickness : 1D list
-        alpha : vp : 1D list
-        beta : vs : 1D list
-        rho : density : 1D list
-        llw : sign for mark contain water layer or not : 0 for contain water layer
-    """
-    pvs_lists = numpy2tensor(pvs_lists)
-    t_lists = numpy2tensor(t_lists)
-    omega = twopi / t_lists
-    wvno = (1 / pvs_lists * omega).to(device)
+def _ensure_tensor(x, device, dtype):
+    if torch.is_tensor(x):
+        return x.to(device=device, dtype=dtype)
+    return torch.as_tensor(x, device=device, dtype=dtype)
 
-    # Preallocate Dunkin's matrix [station,pvs_points,5,5]
-    ca = torch.empty((pvs_lists.shape[0], pvs_lists.shape[1], 5, 5)).to(device)
 
-    # dunkin's matrix [station,pvs_points,vs,5]
-    e = torch.zeros((wvno.shape[0], wvno.shape[1], alpha.shape[1], 5)).to(device)
-    omega = torch.max(omega, torch.tensor(1.0e-4).to(torch.float32))
+def dltar4_vector(pvs_lists, t_lists, d, alpha, beta, rho, llw=1, device="cpu", normalize=True):
+    """
+    Branchless Dunkin Rayleigh-wave period equation with optional per-layer
+    `normc` normalization (`normalize=True`).
+    """
+    target_device = pvs_lists.device if torch.is_tensor(pvs_lists) else torch.device(device)
+    target_dtype = pvs_lists.dtype if (torch.is_tensor(pvs_lists) and pvs_lists.is_floating_point()) else torch.float32
+
+    pvs_lists = _ensure_tensor(pvs_lists, target_device, target_dtype)
+    t_lists = _ensure_tensor(t_lists, target_device, target_dtype)
+    d = _ensure_tensor(d, target_device, target_dtype)
+    alpha = _ensure_tensor(alpha, target_device, target_dtype)
+    beta = _ensure_tensor(beta, target_device, target_dtype)
+    rho = _ensure_tensor(rho, target_device, target_dtype)
+
+    omega = torch.clamp(twopi / t_lists, min=1.0e-4)
+    wvno = omega / pvs_lists
     wvno2 = wvno * wvno
-    xka = omega / alpha[:, [-1]]  # 切片之后不要丢失维度
-    xkb = omega / beta[:, [-1]]
-    wvnop = wvno + xka
-    wvnom = torch.abs(wvno - xka)
-    ra = torch.sqrt(wvnop * wvnom)
-    wvnop = wvno + xkb
-    wvnom = torch.abs(wvno - xkb)
-    rb = torch.sqrt(wvnop * wvnom)
-    t = beta[:, [-1]] / omega
 
-    # E matrix for the bottom half-space
-    gammk = 2.0 * t * t
+    xka = omega / alpha[:, -1:]
+    xkb = omega / beta[:, -1:]
+    ra = torch.sqrt((wvno + xka) * torch.abs(wvno - xka) + 1.0e-24)
+    rb = torch.sqrt((wvno + xkb) * torch.abs(wvno - xkb) + 1.0e-24)
+    t_bot = beta[:, -1:] / omega
+
+    # E vector for the bottom half-space: shape (B, Nf, 5)
+    gammk = 2.0 * t_bot * t_bot
     gam = gammk * wvno2
     gamm1 = gam - 1.0
-    rho1 = rho[:, [-1]]
-    e[:, :, -1, 0] = rho1 * rho1 * (gamm1 * gamm1 - gam * gammk * ra * rb)
-    e[:, :, -1, 1] = -rho1 * ra
-    e[:, :, -1, 2] = rho1 * (gamm1 - gammk * ra * rb)
-    e[:, :, -1, 3] = rho1 * rb
-    e[:, :, -1, 4] = wvno2 - ra * rb
-    # Matrix multiplication from bottom layer upward
-    for m in range(d.shape[-1] - 2, llw, -1):
-        xka = omega / alpha[:, [m]]
-        xkb = omega / beta[:, [m]]
-        t = beta[:, [m]] / omega
-        gammk = 2.0 * t * t
-        gam = gammk * wvno2
-        wvnop = wvno + xka
-        wvnom = torch.abs(wvno - xka)
-        ra = torch.sqrt(wvnop * wvnom)
-        wvnop = wvno + xkb
-        wvnom = torch.abs(wvno - xkb)
-        rb = torch.sqrt(wvnop * wvnom)
+    rho1 = rho[:, -1:]
+    e = torch.stack(
+        [
+            rho1 * rho1 * (gamm1 * gamm1 - gam * gammk * ra * rb),
+            -rho1 * ra,
+            rho1 * (gamm1 - gammk * ra * rb),
+            rho1 * rb,
+            wvno2 - ra * rb,
+        ],
+        dim=-1,
+    )
+    if normalize:
+        e = e / torch.clamp(e.abs().amax(dim=-1, keepdim=True), min=1.0e-30)
 
-        dpth = torch.ones_like(wvno) * d[:, [m]]
-        rho1 = rho[:, [m]]
+    # Propagate upward from layer N-2 down to layer (llw + 1)
+    for m in range(d.shape[-1] - 2, llw, -1):
+        xka = omega / alpha[:, m : m + 1]
+        xkb = omega / beta[:, m : m + 1]
+        t_m = beta[:, m : m + 1] / omega
+        gammk = 2.0 * t_m * t_m
+        gam = gammk * wvno2
+        ra = torch.sqrt((wvno + xka) * torch.abs(wvno - xka) + 1.0e-24)
+        rb = torch.sqrt((wvno + xkb) * torch.abs(wvno - xkb) + 1.0e-24)
+
+        dpth = d[:, m : m + 1].expand_as(wvno)
+        rho1 = rho[:, m : m + 1]
         p = ra * dpth
         q = rb * dpth
-        # Evaluate cosP, cosQ...
         _, _, a0, cpcq, cpy, cpz, cqw, cqx, xy, xz, wy, wz = var_vector(
             p, q, ra, rb, wvno, xka, xkb, dpth
         )
-        # Evaluate Dunkin's matrix
-        ca = ca[:, :, :, :]
         ca = dnka_vector(
-            wvno2, gam, gammk, rho1, a0, cpcq, cpy, cpz, cqw, cqx, xy, xz, wy, wz, ca
+            wvno2, gam, gammk, rho1, a0, cpcq, cpy, cpz, cqw, cqx, xy, xz, wy, wz
         )
-        # 多层累计
-        ee = torch.zeros(ca.shape[0], ca.shape[1], 1, 5).to(device)  # [m,n,1,5]
-        e_temp = e[:, :, [m + 1], :]
-        # ee = torch.bmm(e_temp,ca)
-        ee = torch.matmul(e_temp, ca)
-
-        # normalization
-        # ee, _ = normc_vector(ee)
-        e[:, :, m, :] = ee[:, :, 0, :]
+        e = torch.matmul(e.unsqueeze(-2), ca).squeeze(-2)
+        if normalize:
+            e = e / torch.clamp(e.abs().amax(dim=-1, keepdim=True), min=1.0e-30)
 
     if llw == 0:
-        xka = omega / alpha[0]
-        wvnop = wvno + xka
-        wvnom = torch.abs(wvno - xka)
-        ra = torch.sqrt(wvnop * wvnom)
-        dpth = d[0]
-        rho1 = rho[0]
+        xka = omega / alpha[:, 0:1]
+        xkb = omega / beta[:, 0:1]
+        ra = torch.sqrt((wvno + xka) * torch.abs(wvno - xka) + 1.0e-24)
+        rb = torch.sqrt((wvno + xkb) * torch.abs(wvno - xkb) + 1.0e-24)
+        dpth = d[:, 0:1].expand_as(wvno)
+        rho1 = rho[:, 0:1]
         p = ra * dpth
+        q = rb * dpth
         w, cosp, _, _, _, _, _, _, _, _, _, _ = var_vector(
-            p, q, ra, 1.0e-5, wvno, xka, xkb, dpth
+            p, q, ra, rb, wvno, xka, xkb, dpth
         )
-        dlt = cosp * e[:, 0, 0] - rho1 * w * e[:, 0, 1]
+        dlt = cosp * e[:, :, 0] - rho1 * w * e[:, :, 1]
     else:
-        dlt = e[:, :, 0, 0]
+        dlt = e[:, :, 0]
     return dlt
 
 

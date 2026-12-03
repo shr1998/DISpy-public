@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 # @Time : 2023/12/23 14:56
+# @Author : haoran song
 # @Site :
 # @File : main.py
 # @Software: PyCharm
@@ -13,6 +14,18 @@ ifunc_list = {
     "dunkin": {"love": 1, "rayleigh": 2},
     "fast-delta": {"love": 1, "rayleigh": 3},
 }
+
+
+def compute_vp_rho(beta, initial_method="Brocher"):
+    """Compute Vp and density from Vs (km/s) using Brocher (2005) or near-surface relation."""
+    method = str(initial_method or "").strip().lower()
+    if method == "brocher":
+        alpha = 0.9409 + 2.0947 * beta - 0.8206 * beta ** 2 + 0.2683 * beta ** 3 - 0.0251 * beta ** 4
+        rho = 1.6612 * alpha - 0.4721 * alpha ** 2 + 0.0671 * alpha ** 3 - 0.0043 * alpha ** 4 + 0.000106 * alpha ** 5
+    else:
+        alpha = 1.73 * beta
+        rho = 0.54 * alpha + 0.25
+    return alpha, rho
 
 
 class FORWARD(torch.nn.Module):
@@ -40,46 +53,39 @@ class FORWARD(torch.nn.Module):
         self.len = len
 
     def forward(self, c_list, t_list):
-        # self.d = d
-        # ref_model = torch.cat((d, a, b, rho), dim=0)
-        # models = self.gen(ref_model)
-        # models = torch.permute(models, (2, 0, 1))
-        # self.b = models[:, 2, :]
-        # self.d = models[:, 0, :]
-        # self.alpha = models[:, 1, :]
-        # self.rho = models[:, 3, :]
-        # c_list = c_list.repeat(self.len(self.b), 1)
-        # t_list = t_list.repeat(self.len(self.b), 1)
-
         self.llw = -1
-        if self.initial_method == "Brocher":
-            self.alpha = 0.9409 + 2.0947 * self.beta - 0.8206 * self.beta ** 2 + 0.2683 * self.beta ** 3 - 0.0251 * self.beta ** 4
-            self.rho = 1.6612 * self.alpha - 0.4721 * self.alpha ** 2 + 0.0671 * self.alpha ** 3 - 0.0043 * self.alpha ** 4 + 0.000106 * self.alpha ** 5
-        else:
-            self.alpha = 1.16 * self.beta + 1.36
-            self.rho = 0.541 + 0.360 * self.alpha - 0.109 * self.alpha ** 2 + 0.005 * self.alpha ** 3
-        # F = surf96_vecter_single_gpu.dltar_vector(self.c_list, self.t_list, self.d, self.a, self.b, self.rho, self.ifunc, self.llw,
-        #                                       device=self.device)
-        F = surf96_vector_all_gpu.dltar_vector(c_list, t_list, self.d, self.alpha, self.beta, self.rho, self.ifunc,
-                                               self.llw, device=self.device)
+        self.alpha, self.rho = compute_vp_rho(self.beta, self.initial_method)
+
+        use_normc = bool(self.para.get("normalize_layers", True))
+        F = surf96_vector_all_gpu.dltar_vector(
+            c_list,
+            t_list,
+            self.d,
+            self.alpha,
+            self.beta,
+            self.rho,
+            self.ifunc,
+            self.llw,
+            device=c_list.device,
+            normalize=use_normc,
+        )
         temp_F = F
-        if self.para['compress']:
-            if self.para['normalized']:
-                # compress with the normalized result
-                # with torch.no_grad():
-                #     Olist = self.t_list.reshape(1,-1)
-                # det = surf_matrix_iter_gpu.dltar_matrix(self.Clist, Olist, self.d, self.a, self.b, self.rho, self.ifunc, self.llw, device=self.device)
+        loss_mode = str(self.para.get("loss_mode", "log1p_normc")).strip().lower()
+
+        if loss_mode == "log1p_normc":
+            det_scale = float(self.para.get("det_scale", 1.0e5))
+            F_all = torch.mean(torch.log1p(det_scale * torch.abs(F)), dim=1)
+            return F_all, temp_F
+
+        if self.para.get("compress", True):
+            if self.para.get("normalized", True):
                 amp = torch.max(F, dim=1, keepdim=True).values - torch.min(F, dim=1, keepdim=True).values
                 F = F / torch.clamp(amp, min=1e-6)
-                # F = F / (torch.max(F, dim=1).values - torch.min(F, dim=1).values)
-                if self.para['compress_method'] == "log":
+                if self.para.get("compress_method") == "log":
                     F = torch.log(torch.abs(F) + 1)
-                elif self.para['compress_method'] == "exp":
-                    # det = det/(torch.max(det,dim=0).values - torch.min(det,dim=0).values)
+                elif self.para.get("compress_method") == "exp":
                     F = 1e-1 ** torch.abs(F) - 1
-                    # det = (1e-1)**torch.abs(det) - 1
             else:
                 F = 1e-1 ** torch.abs(F) - 1
-        # F = self.linear_layer(F)
         F_all = torch.mean(torch.abs(F), dim=1)
         return F_all, temp_F
