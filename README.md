@@ -102,6 +102,77 @@ docker build --build-arg BASE_IMAGE=nvidia/cuda:12.4.1-runtime-ubuntu22.04 -t di
 - **Linux x64** (native Conda or Docker via `Dockerfile`): Full CLI workflows, unit tests, CUDA 12.x GPU workflows (`>=525.60` driver), and headless (`QT_QPA_PLATFORM=offscreen`) or X11 GUI execution.
 - **CPU-Only Mode**: When no NVIDIA GPU, CUDA driver, or CuPy installation is available, DISpy automatically falls back to NumPy and PyTorch-CPU across the entire workflow—including HDF5/TDMS/SAC data loading, ambient-noise cross-correlation (`dispy/utillis_new_gpu.py`), dispersion imaging (Phase-Shift, F-J, MFJ, and $f\text{-}k$ in `dispy/disp_cal.py`), manual and U-Net dispersion picking, and 1D/2D inversion (`dispy/ls_inv.py` and `dispy/SDI.py`).
 
+## Quick Start on Linux (x64)
+
+### 1. Install system libraries (Ubuntu / Debian)
+
+For PyQt5 desktop GUI and OpenGL rendering on Linux, install the required XCB/GL system libraries:
+
+```bash
+sudo apt-get update && sudo apt-get install -y --no-install-recommends \
+    libgl1 libegl1 libglib2.0-0 libfontconfig1 libfreetype6 \
+    libx11-xcb1 libxrender1 libxext6 libsm6 libxkbcommon-x11-0 \
+    libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 \
+    libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 libxcb-xfixes0 \
+    libdbus-1-3 fonts-dejavu-core
+```
+
+For CUDA 12.x GPU acceleration, verify that an NVIDIA driver (`>=525.60`) is installed (`nvidia-smi`). If no NVIDIA GPU is present, DISpy automatically runs in CPU-only mode.
+
+### 2. Clone and install Python dependencies
+
+```bash
+git clone --branch srl-reproducibility https://github.com/shr1998/DISpy-public.git
+cd DISpy-public
+```
+
+- **Option A — Conda (recommended, Python 3.10):**
+  ```bash
+  # CPU-only (no NVIDIA GPU / CUDA required):
+  conda env create -f environment.yml
+  conda activate dispy-py310
+
+  # OR CUDA 12.x GPU (CuPy 13.x + PyTorch 2.7.1+cu128):
+  conda env create -f environment-gpu-cu12.yml
+  conda activate dispy-py310-cu12
+  ```
+
+- **Option B — Python `venv` + `pip` (Python 3.10):**
+  ```bash
+  python3.10 -m venv .venv
+  source .venv/bin/activate
+  python -m pip install --upgrade pip
+
+  # CPU-only:
+  pip install --extra-index-url https://download.pytorch.org/whl/cpu \
+      -r requirements-cpu.txt torch==2.7.1+cpu torchvision==0.22.1+cpu
+
+  # OR CUDA 12.x GPU:
+  pip install --extra-index-url https://download.pytorch.org/whl/cu128 \
+      -r requirements-gpu-cu12.txt torch==2.7.1+cu128 torchvision==0.22.1+cu128
+  ```
+
+- **Option C — Docker (reproducible Linux container):**
+  ```bash
+  docker build -t dispy:cpu .
+  docker run --rm -e QT_QPA_PLATFORM=offscreen dispy:cpu python -m unittest discover -s /app/tests -v
+  ```
+
+### 3. Verify and launch DISpy on Linux
+
+```bash
+# Run unit tests (works on both desktop and headless servers):
+QT_QPA_PLATFORM=offscreen python -m unittest discover -s tests -v
+
+# Launch GUI on a Linux desktop (X11 / Wayland):
+python main.py
+
+# Run CLI / headless server without a display:
+QT_QPA_PLATFORM=offscreen python tools/manual_tests/run_hefei_public_15min.py
+```
+
+If you connect over SSH and need the GUI window, use X11 forwarding (`ssh -X`) or `xvfb-run -a python main.py`.
+
 ### 3. Run the paper's Hefei example
 
 Download [`DISpy_DAS_20220325_0000_0015.h5`](https://data.mendeley.com/public-files/datasets/6stx9wytt9/files/4a3e1d91-4ffc-4262-bf8e-7273b735eb5a/file_downloaded)

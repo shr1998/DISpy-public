@@ -4184,6 +4184,7 @@ class run_inv(QThread):
                     init_scale=float(getattr(self.params, "lr", 0.3)),
                     scale_decay=float(getattr(self.params, "gamma", 0.5)),
                     stop_flag=self.isInterruptionRequested,
+                    mono_weight=float(getattr(self.params, "mono_weight", 0.12)),
                 )
                 if isinstance(best, dict):
                     if not invert_thickness:
