@@ -1,4 +1,9 @@
+import json
+import subprocess
+import sys
+import tempfile
 import unittest
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -39,3 +44,42 @@ class CorrelationBackendTests(unittest.TestCase):
         # Edge bins must not be inflated (~2x) relative to interior bins.
         np.testing.assert_allclose(np.abs(whitened[0, 0, left:right]),
                                    np.abs(whitened[0, 0, left + 20]), rtol=1e-12)
+
+    def test_benchmark_script_synthetic_cli(self):
+        repo_root = Path(__file__).resolve().parents[1]
+        script = repo_root / "tools" / "benchmarks" / "run_scalability_benchmark.py"
+        with tempfile.TemporaryDirectory() as tmpd:
+            out_json = Path(tmpd) / "bench.json"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(script),
+                    "--synthetic",
+                    "--channels",
+                    "20",
+                    "--c-range",
+                    "5",
+                    "--step",
+                    "5",
+                    "--duration",
+                    "12",
+                    "--cc-len",
+                    "4",
+                    "--time-step",
+                    "4",
+                    "--time-range",
+                    "1.5",
+                    "--out",
+                    str(out_json),
+                ],
+                cwd=str(tmpd),
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
+            payload = json.loads(out_json.read_text(encoding="utf-8"))
+            for key in ("cpu_e2e_s", "backend", "n_pairs", "phase_shift_cpu_s"):
+                self.assertIn(key, payload)
+            self.assertGreater(payload["cpu_e2e_s"], 0.0)
+            self.assertGreater(payload["n_pairs"], 0)
