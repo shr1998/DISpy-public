@@ -14,6 +14,7 @@ import datetime
 
 import psutil
 import torch
+import torch.nn.functional as F
 try:
     import cupy as cp
     from cupy.fft import rfftfreq, rfft
@@ -1217,6 +1218,38 @@ def ncf_slced(filename):
         data_raw = read_single_h5(files[i])
 
 
+def _compute_resonance_scale_numpy(data_all, start_ch, stop_ch, smooth_win=11,
+                                   thresh_mult=3.0, expand_bins=2, eps=1e-12,
+                                   ch_chunk=128):
+    """Compute a 1D resonance-suppression scale vector without materializing all channels."""
+    n_ch = max(0, stop_ch - start_ch)
+    if n_ch == 0 or data_all.shape[1] == 0:
+        return None
+    npts = data_all.shape[-1]
+    psd_sum = np.zeros(npts, dtype=np.float64)
+    for c0 in range(start_ch, stop_ch, ch_chunk):
+        c1 = min(stop_ch, c0 + ch_chunk)
+        blk = np.asarray(data_all[c0:c1], dtype=np.float64)
+        psd_sum += np.sum(blk * blk, axis=(0, 1))
+    psd = psd_sum / (n_ch * data_all.shape[1])
+
+    width = smooth_win if smooth_win % 2 else smooth_win + 1
+    baseline = np.convolve(psd, np.ones(width) / width, mode='same')
+    peaks = psd > baseline * thresh_mult
+    if expand_bins:
+        peaks = np.convolve(
+            peaks.astype(np.int8), np.ones(2 * expand_bins + 1), mode='same'
+        ) > 0
+    keep = ~peaks
+    if keep.all():
+        return None
+    good = np.flatnonzero(keep)
+    replacement = baseline if good.size < 2 else np.interp(
+        np.arange(psd.size), good, psd[good]
+    )
+    return np.sqrt(replacement / (psd + eps))
+
+
 def _suppress_resonances_numpy(data, smooth_win=11, thresh_mult=3.0,
                                 expand_bins=2, eps=1e-12):
     psd = np.mean(np.abs(data) ** 2, axis=tuple(range(data.ndim - 1)))
@@ -1285,6 +1318,68 @@ def _whiten_spectra_numpy(spectra, params):
     return spectra
 
 
+def _whiten_spectra_torch(spectra, params):
+    """Apply passband tapering, rma/phase_only whitening, and Hermitian symmetry on torch tensors."""
+    nfft = spectra.shape[-1]
+    half = nfft // 2
+    device = spectra.device
+    freq = np.fft.fftfreq(nfft, d=float(params['delta']))[:half]
+    selected = np.flatnonzero(
+        (freq >= float(params['freqmin'])) & (freq <= float(params['freqmax']))
+    )
+    if selected.size == 0:
+        raise ValueError('The whitening frequency band contains no FFT bins')
+
+    left, right = int(selected[0]), int(selected[-1])
+    low = max(1, left - 100)
+    high = min(half, right + 100)
+    spectra[..., :low] = 0
+    if left > low:
+        taper = torch.cos(
+            torch.linspace(np.pi / 2, np.pi, left - low, dtype=torch.float64, device=device)
+        ) ** 2
+        band_low = spectra[..., low:left]
+        spectra[..., low:left] = torch.polar(
+            taper.broadcast_to(band_low.shape), torch.angle(band_low)
+        )
+
+    if params['freq_norm'] == 'phase_only':
+        band_mid = spectra[..., left:right]
+        spectra[..., left:right] = torch.polar(
+            torch.ones(band_mid.shape, dtype=torch.float64, device=device),
+            torch.angle(band_mid),
+        )
+    else:
+        smooth_n = int(params['smooth_N'])
+        band = spectra[..., left:right].abs()
+        if smooth_n > 0 and band.shape[-1] > 0 and band.numel() > 0:
+            pad_n = min(smooth_n, band.shape[-1])
+            padded = torch.cat((band[..., :pad_n], band, band[..., -pad_n:]), dim=-1)
+            kernel = torch.ones((1, 1, 2 * smooth_n), dtype=torch.float64, device=device) / (
+                2 * smooth_n + 1
+            )
+            flat = padded.reshape(-1, 1, padded.shape[-1])
+            smooth = F.conv1d(
+                F.pad(flat, (smooth_n - 1, smooth_n), value=0.0), kernel
+            ).reshape_as(padded)[..., pad_n:-pad_n]
+            smooth = torch.where(smooth == 0, torch.ones_like(smooth), smooth)
+        else:
+            smooth = band
+        spectra[..., left:right] /= smooth.clamp_min(np.finfo(float).eps)
+
+    if high > right:
+        taper = torch.cos(
+            torch.linspace(0.0, np.pi / 2, high - right, dtype=torch.float64, device=device)
+        ) ** 2
+        band_high = spectra[..., right:high]
+        spectra[..., right:high] = torch.polar(
+            taper.broadcast_to(band_high.shape), torch.angle(band_high)
+        )
+    spectra[..., high:half] = 0
+    spectra[..., -half + 1:] = spectra[..., 1:half].conj().flip(-1)
+    return spectra
+
+
 def _pws_numpy(arr, stack_axis):
     mask = ~np.isnan(arr)
     valid = np.maximum(np.sum(mask, axis=stack_axis), 1)
@@ -1302,9 +1397,23 @@ def _corrs_cor_numpy(data_all, params, sou_ind, callback_func,
     source_indices = list(range(
         int(params['b_ch']), int(params['e_ch']) - c_range - 1, int(params['step'])
     ))
-    total = max(len(source_indices), 1)
+    if not source_indices:
+        return []
     nfft = data_all.shape[-1]
     half = nfft // 2
+    active_stop = min(data_all.shape[0], source_indices[-1] + c_range + 1)
+    res_scale = _compute_resonance_scale_numpy(data_all, source_indices[0], active_stop)
+
+    def _prepare_numpy(ch0, ch1):
+        blk = np.asarray(data_all[ch0:ch1], dtype=np.float64)
+        if res_scale is not None:
+            blk = blk * res_scale.reshape((1,) * (blk.ndim - 1) + (-1,))
+        return _whiten_spectra_numpy(np.fft.fft(blk, n=nfft, axis=-1), params)
+
+    cached_start = 0
+    cached_stop = 0
+    cached_spectra = None
+    total = len(source_indices)
     results = []
 
     for source_number, source in enumerate(source_indices):
@@ -1312,17 +1421,28 @@ def _corrs_cor_numpy(data_all, params, sou_ind, callback_func,
             progress_start
             + (progress_end - progress_start) * (source_number + 1) / total
         )))
-        window = np.asarray(data_all[source:source + c_range + 1], dtype=np.float64)
-        window = _suppress_resonances_numpy(window)
-        spectra = _whiten_spectra_numpy(np.fft.fft(window, n=nfft, axis=-1), params)
-        valid = sou_ind[source] * sou_ind[source:source + c_range + 1]
+        s_start = source
+        s_stop = min(data_all.shape[0], source + c_range + 1)
+        if cached_spectra is None or s_start >= cached_stop:
+            cached_spectra = _prepare_numpy(s_start, s_stop)
+        else:
+            reused = cached_spectra[s_start - cached_start:min(s_stop, cached_stop) - cached_start]
+            if s_stop > cached_stop:
+                cached_spectra = np.concatenate((reused, _prepare_numpy(cached_stop, s_stop)), axis=0)
+            else:
+                cached_spectra = reused
+        cached_start, cached_stop = s_start, s_stop
+
+        spectra = cached_spectra
+        valid = sou_ind[source] * sou_ind[s_start:s_stop]
 
         if params['substack']:
-            spectra *= valid[..., None]
+            # Do not mutate cached_spectra in place because channels are reused across overlapping subarrays.
+            sub_spectra = spectra * valid[..., None]
             offset_stacks = []
-            for offset in range(spectra.shape[0]):
-                first = spectra if offset == 0 else spectra[:-offset]
-                second = spectra if offset == 0 else spectra[offset:]
+            for offset in range(sub_spectra.shape[0]):
+                first = sub_spectra if offset == 0 else sub_spectra[:-offset]
+                second = sub_spectra if offset == 0 else sub_spectra[offset:]
                 corr = np.conj(first) * second
                 corr[..., :half] -= np.mean(corr[..., :half], axis=-1, keepdims=True)
                 corr[..., -half + 1:] = np.flip(
@@ -1383,10 +1503,12 @@ def _unit_phase_torch(analytic):
 
 def _corrs_cor_torch(data_all, params, sou_ind, callback_func,
                      progress_start, progress_end, device):
-    """Use CUDA for the repeated inverse FFT and phase-weighted stacks."""
+    """Use CUDA for spectral whitening, cross-subarray spectral reuse, IFFT, and PWS."""
     aperture = int(params['c_range'])
-    sources = range(int(params['b_ch']), int(params['e_ch']) - aperture - 1,
-                    int(params['step']))
+    sources = list(range(int(params['b_ch']), int(params['e_ch']) - aperture - 1,
+                         int(params['step'])))
+    if not sources:
+        return []
     nfft = data_all.shape[-1]
     # Bound the temporary complex arrays, including cuFFT workspace headroom.
     budget = 128 * 1024 ** 2
@@ -1394,32 +1516,69 @@ def _corrs_cor_torch(data_all, params, sou_ind, callback_func,
         budget = min(budget, torch.cuda.mem_get_info(device)[0] // 8)
     pair_bytes = data_all.shape[1] * nfft * np.dtype(np.complex128).itemsize
     pair_block = max(1, budget // pair_bytes)
+
+    active_stop = min(data_all.shape[0], sources[-1] + aperture + 1)
+    res_scale = _compute_resonance_scale_numpy(data_all, sources[0], active_stop)
+    res_scale_dev = (
+        torch.as_tensor(res_scale, dtype=torch.float64, device=device)
+        if res_scale is not None else None
+    )
+
+    def _prepare_torch(ch0, ch1):
+        blk = torch.as_tensor(np.asarray(data_all[ch0:ch1], dtype=np.float64),
+                              dtype=torch.float64, device=device)
+        if res_scale_dev is not None:
+            blk = blk * res_scale_dev
+        return _whiten_spectra_torch(torch.fft.fft(blk, n=nfft, dim=-1), params)
+
+    cached_start = 0
+    cached_stop = 0
+    cached_spectra = None
     results = []
 
     for index, source in enumerate(sources):
         callback_func(int(round(progress_start + (progress_end - progress_start)
                                 * (index + 1) / len(sources))))
-        window = np.asarray(data_all[source:source + aperture + 1], dtype=np.float64)
-        window = _suppress_resonances_numpy(window)
-        spectra = _whiten_spectra_numpy(np.fft.fft(window, axis=-1), params)
-        spectra = torch.from_numpy(spectra).to(device)
-        valid = torch.as_tensor(sou_ind[source] * sou_ind[source:source + len(spectra)],
+        s_start = source
+        s_stop = min(data_all.shape[0], source + aperture + 1)
+        if cached_spectra is None or s_start >= cached_stop:
+            cached_spectra = None
+            cached_spectra = _prepare_torch(s_start, s_stop)
+        else:
+            reused = cached_spectra[s_start - cached_start:min(s_stop, cached_stop) - cached_start]
+            if s_stop > cached_stop:
+                new_spec = _prepare_torch(cached_stop, s_stop)
+                cached_spectra = torch.cat((reused, new_spec), dim=0)
+                del new_spec
+            else:
+                cached_spectra = reused
+        cached_start, cached_stop = s_start, s_stop
+
+        spectra = cached_spectra
+        valid = torch.as_tensor(sou_ind[source] * sou_ind[s_start:s_stop],
                                 dtype=torch.float64, device=device)
         stacks = torch.empty((len(spectra), nfft), dtype=torch.float64, device=device)
 
         if params['substack']:
-            spectra.mul_(valid[..., None])
-            for offset in range(len(spectra)):
-                pairs = len(spectra) - offset
+            # Preserve cached_spectra unmodified for subsequent overlapping subarrays.
+            sub_spectra = spectra * valid[..., None]
+            for offset in range(len(sub_spectra)):
+                pairs = len(sub_spectra) - offset
                 corr_sum = torch.zeros_like(stacks[0])
-                phase_sum = torch.zeros(nfft, dtype=spectra.dtype, device=device)
+                phase_sum = torch.zeros(nfft, dtype=sub_spectra.dtype, device=device)
                 for begin in range(0, pairs, pair_block):
                     stop = min(pairs, begin + pair_block)
                     analytic = _analytic_correlation_torch(
-                        spectra[begin:stop], spectra[begin + offset:stop + offset])
+                        sub_spectra[begin:stop], sub_spectra[begin + offset:stop + offset])
+                    # Explicitly zero masked rows after batched IFFT/FFT (cuFFT odd-length noise on zero rows).
+                    pair_mask = (
+                        (valid[begin:stop] != 0)
+                        & (valid[begin + offset:stop + offset] != 0)
+                    )
+                    analytic.mul_(pair_mask[..., None])
                     corr_sum += analytic.real.sum(dim=(0, 1))
                     phase_sum += _unit_phase_torch(analytic).sum(dim=(0, 1))
-                count = pairs * spectra.shape[1]
+                count = pairs * sub_spectra.shape[1]
                 stacks[offset] = (corr_sum / count) * (phase_sum / count).abs().square()
         else:
             for begin in range(0, len(spectra), pair_block):

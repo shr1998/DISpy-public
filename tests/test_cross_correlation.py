@@ -39,3 +39,61 @@ class CorrelationBackendTests(unittest.TestCase):
         # Edge bins must not be inflated (~2x) relative to interior bins.
         np.testing.assert_allclose(np.abs(whitened[0, 0, left:right]),
                                    np.abs(whitened[0, 0, left + 20]), rtol=1e-12)
+
+    def test_overlapping_subarray_spectral_reuse_and_gpu_whitening(self):
+        devices = [torch.device('cpu')]
+        if torch.cuda.is_available():
+            devices.append(torch.device('cuda'))
+
+        for samples in (64, 65):
+            data = np.random.default_rng(2026 + samples).standard_normal((10, 4, samples))
+            valid = np.ones(data.shape[:2])
+            valid[0, 1] = 0
+            valid[1, 1] = 1
+            valid[3, 0] = 0
+            for freq_norm in ('rma', 'phase_only'):
+                for substack in (False, True):
+                    params = dict(b_ch=0, e_ch=10, step=1, c_range=3, delta=0.01,
+                                  freqmin=2.0, freqmax=40.0, freq_norm=freq_norm,
+                                  smooth_N=3, substack=substack)
+                    expected = cc._corrs_cor_numpy(data, params, valid, lambda _: None, 0, 100)
+
+                    # Compare against independent per-subarray evaluation using the exact active resonance scale.
+                    scale = cc._compute_resonance_scale_numpy(data, 0, 10)
+                    scaled_data = data if scale is None else data * scale.reshape(1, 1, -1)
+                    single_ref = []
+                    for source in range(0, 10 - 3 - 1, 1):
+                        sub_params = dict(params, b_ch=source, e_ch=source + 4 + 2, step=10)
+                        single_ref.extend(
+                            cc._corrs_cor_numpy(scaled_data, sub_params, valid, lambda _: None, 0, 100)
+                        )
+                    np.testing.assert_allclose(expected, single_ref, rtol=1e-12, atol=1e-14)
+
+                    for device in devices:
+                        with self.subTest(samples=samples, freq_norm=freq_norm,
+                                          substack=substack, device=str(device)):
+                            actual = cc.corrs_cor(data, params, valid, lambda _: None, device=device)
+                            np.testing.assert_allclose(actual, expected, rtol=1e-10, atol=1e-12)
+
+    def test_non_overlapping_step_and_empty_sources(self):
+        devices = [torch.device('cpu')]
+        if torch.cuda.is_available():
+            devices.append(torch.device('cuda'))
+
+        data = np.random.default_rng(99).standard_normal((12, 3, 64))
+        valid = np.ones(data.shape[:2])
+        valid[2, 2] = 0
+        valid[8, 0] = 0
+
+        params = dict(b_ch=0, e_ch=12, step=5, c_range=3, delta=0.01,
+                      freqmin=2.0, freqmax=40.0, freq_norm='rma',
+                      smooth_N=3, substack=True)
+        expected = cc._corrs_cor_numpy(data, params, valid, lambda _: None, 0, 100)
+        for device in devices:
+            actual = cc.corrs_cor(data, params, valid, lambda _: None, device=device)
+            np.testing.assert_allclose(actual, expected, rtol=1e-10, atol=1e-12)
+
+        empty_params = dict(params, b_ch=8, e_ch=12, c_range=3)
+        self.assertEqual(cc._corrs_cor_numpy(data, empty_params, valid, lambda _: None, 0, 100), [])
+        for device in devices:
+            self.assertEqual(cc.corrs_cor(data, empty_params, valid, lambda _: None, device=device), [])
