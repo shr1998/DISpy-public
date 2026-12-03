@@ -297,6 +297,7 @@ INV_PARAM_KEY_ORDER = [
     "disp_resample_points",
     "inv_profile_smooth",
     "ls",
+    "ls_workers",
     "device",
     "fmin",
     "fmax",
@@ -331,6 +332,7 @@ def _ensure_default_inv_params(params_like):
         "disp_resample_points": 32,
         "inv_profile_smooth": 1,
         "ls": True,
+        "ls_workers": min(4, max(1, (os.cpu_count() or 2) // 2)),
         "device": "cuda",
         "fmin": 0.5,
         "fmax": 40.0,
@@ -2334,7 +2336,7 @@ class InteractiveDispPlot(_ResponsivePlotMixin, QWidget):
             start_sta = 0
         channel = int(params.get('b_ch', 0)) + (pic_num + start_sta) * step
 
-        # 绘制散点（兼容相对键与绝对通道键）
+        # 若提供模态曲线，则叠加彩色曲线、分阶彩色散点与图例；否则保留白色单色散点
         self.scatter = None
         raw_scatter = self._resolve_scatter_data(disp_temp_all, pic_num, step, start_sta, channel)
         if raw_scatter is not None:
@@ -2346,83 +2348,97 @@ class InteractiveDispPlot(_ResponsivePlotMixin, QWidget):
                 scatter_arr = np.empty((0, 2), dtype=float)
             self.callback.emit(scatter_arr)
             self.current_scatter_data = scatter_arr.copy()
-            if len(scatter_arr) > 0:
-                self.scatter = ax.scatter(
-                    scatter_arr[:, 0],
-                    scatter_arr[:, 1],
-                    s=20,
-                    c='white',
-                    edgecolors='black',
-                    linewidths=0.6,
-                    picker=5,
-                    zorder=5,
-                )
         else:
             self.current_scatter_data = np.empty((0, 2), dtype=float)
 
-        # 若提供模态曲线，则叠加彩色曲线与图例以便清晰区分各阶模态
-        n_picked_pts = len(self.current_scatter_data)
+        valid_curves = []
         if curves is not None:
             valid_curves = [
                 np.asarray(c, dtype=float)
                 for c in curves
                 if np.asarray(c).ndim == 2 and np.asarray(c).shape[1] >= 2 and len(c) > 0
             ]
-            if valid_curves:
-                display_styles = [
-                    ("Fundamental", "#00e676"),
-                    ("Mode 1", "#ffeb3b"),
-                    ("Mode 2", "#ff4081"),
-                    ("Mode 3", "#00e5ff"),
-                    ("Mode 4", "#ff9100"),
-                ]
-                curve_order = order_centerlines_by_min_frequency(valid_curves)
-                handles = []
-                for rank, curve_idx in enumerate(curve_order):
-                    label, color = (
-                        display_styles[rank]
-                        if rank < len(display_styles)
-                        else (f"Mode {rank}", "#ffffff")
-                    )
-                    c_arr = valid_curves[curve_idx]
-                    line, = ax.plot(
-                        c_arr[:, 0],
-                        c_arr[:, 1],
-                        color=color,
-                        linewidth=2.0,
-                        zorder=4,
-                        label=label,
-                    )
-                    handles.append(line)
-                if handles:
-                    ax.legend(handles=handles, loc="best", fontsize=8, framealpha=0.75)
-                if self.scatter is None:
-                    combined_pts = np.vstack(valid_curves)[:, :2]
-                    n_picked_pts = len(combined_pts)
-                    self.current_scatter_data = combined_pts.copy()
-                    self.scatter = ax.scatter(
-                        combined_pts[:, 0],
-                        combined_pts[:, 1],
-                        s=20,
-                        c='white',
-                        edgecolors='black',
-                        linewidths=0.6,
-                        picker=5,
-                        zorder=5,
-                    )
-            elif n_picked_pts == 0:
-                ax.text(
-                    0.5,
-                    0.5,
-                    "No dispersion points detected",
-                    transform=ax.transAxes,
-                    ha="center",
-                    va="center",
-                    color="white",
-                    fontsize=10,
-                    bbox=dict(boxstyle="round,pad=0.3", facecolor="black", alpha=0.55),
-                    zorder=6,
+
+        n_picked_pts = len(self.current_scatter_data)
+        if valid_curves:
+            display_styles = [
+                ("Fundamental", "#00e676"),
+                ("Mode 1", "#ffeb3b"),
+                ("Mode 2", "#ff4081"),
+                ("Mode 3", "#00e5ff"),
+                ("Mode 4", "#ff9100"),
+            ]
+            curve_order = order_centerlines_by_min_frequency(valid_curves)
+            handles = []
+            mode_point_chunks = []
+            mode_color_chunks = []
+            for rank, curve_idx in enumerate(curve_order):
+                label, color = (
+                    display_styles[rank]
+                    if rank < len(display_styles)
+                    else (f"Mode {rank}", "#ffffff")
                 )
+                c_arr = valid_curves[curve_idx]
+                finite_mask = np.isfinite(c_arr[:, 0]) & np.isfinite(c_arr[:, 1])
+                c_arr = c_arr[finite_mask, :2]
+                if len(c_arr) == 0:
+                    continue
+                line, = ax.plot(
+                    c_arr[:, 0],
+                    c_arr[:, 1],
+                    color=color,
+                    linewidth=1.8,
+                    marker='o',
+                    markersize=4.0,
+                    markeredgecolor='black',
+                    markeredgewidth=0.45,
+                    zorder=4,
+                    label=label,
+                )
+                handles.append(line)
+                mode_point_chunks.append(c_arr)
+                mode_color_chunks.extend([color] * len(c_arr))
+            if handles:
+                ax.legend(handles=handles, loc="best", fontsize=8, framealpha=0.75)
+            if mode_point_chunks:
+                combined_pts = np.vstack(mode_point_chunks)
+                n_picked_pts = len(combined_pts)
+                if len(self.current_scatter_data) == 0:
+                    self.current_scatter_data = combined_pts.copy()
+                self.scatter = ax.scatter(
+                    combined_pts[:, 0],
+                    combined_pts[:, 1],
+                    s=22,
+                    c=mode_color_chunks,
+                    edgecolors='black',
+                    linewidths=0.5,
+                    picker=5,
+                    zorder=5,
+                )
+        elif len(self.current_scatter_data) > 0:
+            self.scatter = ax.scatter(
+                self.current_scatter_data[:, 0],
+                self.current_scatter_data[:, 1],
+                s=20,
+                c='white',
+                edgecolors='black',
+                linewidths=0.6,
+                picker=5,
+                zorder=5,
+            )
+        elif curves is not None:
+            ax.text(
+                0.5,
+                0.5,
+                "No dispersion points detected",
+                transform=ax.transAxes,
+                ha="center",
+                va="center",
+                color="white",
+                fontsize=10,
+                bbox=dict(boxstyle="round,pad=0.3", facecolor="black", alpha=0.55),
+                zorder=6,
+            )
 
         # 恢复之前的视图范围
         if preserve_view and prev_xlim and prev_ylim:
@@ -2664,7 +2680,7 @@ class inv_Window(QMainWindow, inv_w):
         fmax_val = max(float(self.params.get('fmax', 40.0)), fmin_val + 0.1)
         vmin_val = float(self.params.get('vmin', 100.0))
         vmax_val = max(float(self.params.get('vmax', 1000.0)), vmin_val + 10.0)
-        self.t_list = 1 / np.linspace(fmin_val, fmax_val, 100)
+        self.t_list = np.sort(1 / np.linspace(fmin_val, fmax_val, 100))
         self.c_list = np.linspace(vmin_val, vmax_val, 100)
         self.pushButton.clicked.connect(self.add_row)
         self.removel.clicked.connect(self.remove_row)
@@ -3068,6 +3084,12 @@ class inv_Window(QMainWindow, inv_w):
 
         updated_params = _ensure_default_inv_params(updated_params)
         self.params = updated_params
+        fmin_val = max(float(self.params.get('fmin', 0.5)), 1e-4)
+        fmax_val = max(float(self.params.get('fmax', 40.0)), fmin_val + 0.1)
+        vmin_val = float(self.params.get('vmin', 100.0))
+        vmax_val = max(float(self.params.get('vmax', 1000.0)), vmin_val + 10.0)
+        self.t_list = np.sort(1.0 / np.linspace(fmin_val, fmax_val, 100))
+        self.c_list = np.linspace(vmin_val, vmax_val, 100)
         self.setWindowTitle(self._build_inv_window_title())
 
         print("\n======= Parameters Updated =======")
@@ -3251,22 +3273,19 @@ class inv_Window(QMainWindow, inv_w):
                 self.show_ccmessage(f"Inversion completed ({self.max_task_id} subarrays).")
             return
 
-        if len(self.active_threads) >= self.max_threads:
-            return
-
         is_ls = bool(self.params.get("ls", True))
         req_dev = str(self.params.get("device", "cuda")).strip().lower()
         need_gpu_mem_check = (not is_ls) and (req_dev != "cpu") and torch.cuda.is_available()
-        if need_gpu_mem_check:
-            free_memory = get_free_gpu_memory()
-            min_vram_mb = float(self.params.get("min_vram_mb", 512.0))
-            if free_memory < min_vram_mb:
-                self.show_ccmessage(
-                    f"Waiting for GPU VRAM ({free_memory:.0f} MB free < {min_vram_mb:.0f} MB required)..."
-                )
-                return
-
-        self.start_new_task()
+        while len(self.active_threads) < self.max_threads and self.task_id < self.max_task_id:
+            if need_gpu_mem_check:
+                free_memory = get_free_gpu_memory()
+                min_vram_mb = float(self.params.get("min_vram_mb", 512.0))
+                if free_memory < min_vram_mb:
+                    self.show_ccmessage(
+                        f"Waiting for GPU VRAM ({free_memory:.0f} MB free < {min_vram_mb:.0f} MB required)..."
+                    )
+                    return
+            self.start_new_task()
 
     def clean_finished_tasks(self):
         """ 清理已完成的任务"""
@@ -3346,10 +3365,15 @@ class inv_Window(QMainWindow, inv_w):
             self.show_ccmessage(f"Started batched AD inversion for {n_tasks} subarrays.")
             return
 
+        default_ls_workers = min(4, max(1, (os.cpu_count() or 2) // 2))
         if is_ls:
             _warmup_surf96_safe()
-
-        self.max_threads = 1
+            self.max_threads = max(
+                1,
+                min(n_tasks, int(self.params.get("ls_workers", default_ls_workers))),
+            )
+        else:
+            self.max_threads = 1
         self.memory_per_thread = 512
         self.max_task_id = n_tasks
         self.task_id = 0
@@ -3473,11 +3497,12 @@ class inv_Window(QMainWindow, inv_w):
 
     def plot_disp_pro(self, task_id, target):
         """回调函数：接收外部传入的数据，并在满足条件时触发渲染"""
-        resolved_task_id = self._resolve_task_id_from_text(show_error=False)
-        if resolved_task_id is not None:
-            self.pic_num = int(resolved_task_id)
-        elif not hasattr(self, "pic_num"):
-            self.pic_num = 0
+        if not self.picchose_disp.hasFocus():
+            resolved_task_id = self._resolve_task_id_from_text(show_error=False)
+            if resolved_task_id is not None:
+                self.pic_num = int(resolved_task_id)
+            elif not hasattr(self, "pic_num"):
+                self.pic_num = 0
         if int(task_id) == int(self.pic_num):
             self.plot_loc = target
             now = time.perf_counter()
@@ -3602,31 +3627,35 @@ class inv_Window(QMainWindow, inv_w):
             modes = split_dispersion_modes_2xn(self.plot_loc, max_modes=params.get('max_mode', 3))
             c_all = []
             _warmup_surf96_safe()
+            t_eval = np.sort(np.asarray(self.t_list, dtype=float))
+            if getattr(self, "running_task_ids", None) and len(t_eval) > 40:
+                t_eval = t_eval[np.linspace(0, len(t_eval) - 1, 40, dtype=int)]
             for mode in range(max(len(modes), 1)):
                 try:
                     c = gsurf96.surf96(
-                        self.t_list,
+                        t_eval,
                         d_vec, self.alpha, self.beta, self.rho,
                         itype=0,
                         mode=mode,
                     )
                 except Exception:
-                    c = np.full_like(self.t_list, np.nan, dtype=float)
+                    c = np.full_like(t_eval, np.nan, dtype=float)
                 c_all.append(c)
             c_all = np.asarray(c_all, dtype=float)
-            t_cache = np.asarray(self.t_list, dtype=float)
+            t_cache = t_eval.copy()
             self._remember_process_plot_cache(cache_key, {
                 "alpha": np.asarray(self.alpha, dtype=float).copy(),
                 "rho": np.asarray(self.rho, dtype=float).copy(),
                 "c_all": c_all.copy(),
-                "t_list": t_cache.copy(),
+                "t_list": t_cache,
             })
-            self.pro_plot.plot(c_all, self.t_list, 0, self.plot_loc, channel_num, c_all, self.t_list)
+            self.pro_plot.plot(c_all, t_eval, 0, self.plot_loc, channel_num, c_all, t_eval)
 
     def _trigger_render(self):
         """触发渲染流程：更新显示框并调用异步渲染任务"""
         # 更新显示的台站编号
-        self.picchose_disp.setText(str(self.pic_num))
+        if not self.picchose_disp.hasFocus():
+            self.picchose_disp.setText(str(self.pic_num))
         # try:
         self.plot_disp()
         # 如果存在额外数据则启动 picked 渲染任务
@@ -4048,7 +4077,7 @@ class run_inv(QThread):
                     c_dbg, f_dbg = mode_arr
                     c_dbg = np.asarray(c_dbg, dtype=float)
                     f_dbg = np.asarray(f_dbg, dtype=float)
-                    inv_mode_id = len(targets) - int(split_idx) - 1
+                    inv_mode_id = int(split_idx)
                     dbg_msg = (
                         f"Task {self.task_id}: split_mode[{int(split_idx)}] -> inv_mode[{inv_mode_id}], "
                         f"points={len(c_dbg)}, "
@@ -4073,7 +4102,7 @@ class run_inv(QThread):
                     if t_new.size == 0:
                         continue
 
-                    inv_mode_idx = len(targets) - i - 1
+                    inv_mode_idx = int(i)
                     self.t[inv_mode_idx] = t_new
                     self.c[inv_mode_idx] = c_new
                     mapped_msg = (
@@ -4297,11 +4326,14 @@ class pick_Window(QMainWindow, pick_w):
         self.setMinimumSize(640, 420)
         if self.width() < 960 or self.height() < 560:
             self.resize(1040, 580)
+        self.parampath.setMinimumWidth(0)
+        self.parampath.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.picchose_disp.setMinimumWidth(40)
+        self.picchose_disp.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         if hasattr(self, "gridLayout"):
             self.gridLayout.setColumnStretch(0, 1)
             self.gridLayout.setColumnStretch(1, 1)
-            self.gridLayout.setRowStretch(0, 0)
-            self.gridLayout.setRowStretch(1, 1)
+            self.gridLayout.setRowStretch(0, 1)
         if hasattr(self, "verticalLayout"):
             self.verticalLayout.setStretch(0, 1)
             self.verticalLayout.setStretch(1, 0)

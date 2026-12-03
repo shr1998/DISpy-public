@@ -12,10 +12,13 @@ from .gsurf96 import surf96
 from scipy.optimize import least_squares,minimize
 from scipy.interpolate import interp1d
 
+import threading
 from threading import local
 
-# 姣忎釜绾跨▼鏈夌嫭绔嬬殑瀛樺偍
+# 每个线程有独立的存储
 thread_local = local()
+_SURF96_WARMUP_LOCK = threading.Lock()
+_SURF96_WARMED = False
 
 
 class ResidualCallback:
@@ -139,11 +142,12 @@ def invert_surf96_adaptive_mc(
         return best
 
     scale = init_scale
+    base_mode = 0 if 0 in obs_dict else next(iter(obs_dict))
     for iround in range(max(1, int(n_round))):
         if stop_flag is not None and stop_flag():
             break
-        obs_dict_t = dict([next(reversed(obs_dict.items()))])
-        period_dict_t = dict([next(reversed(period_dict.items()))])
+        obs_dict_t = {base_mode: obs_dict[base_mode]}
+        period_dict_t = {base_mode: period_dict[base_mode]}
 
         init_models = random_initial_models_monotonic_perturb(
             base_model,
@@ -634,18 +638,24 @@ best_state = {
 
 
 def _warmup_surf96_safe():
-    dummy_model = {
-        'period': np.logspace(0.5, 2, 20),
-        'thickness': np.array([3.0, 10.0, 20.0]),
-        'vp': np.array([5.5, 6.8, 7.8, 8.2]),
-        'vs': np.array([3.1, 3.9, 4.5, 4.7]),
-        'rho': np.array([2.5, 2.8, 3.1, 3.3]),
-    }
-    try:
-        surf96(**dummy_model, mode=0, itype=0, ifunc=3)
-    except:
-        pass  # 姘歌繙涓嶈棰勭儹褰卞搷涓荤▼搴?
-# _warmup_surf96_safe()
+    """Compile and cache Numba kernels for surf96 once in a thread-safe block."""
+    global _SURF96_WARMED
+    if _SURF96_WARMED:
+        return
+    with _SURF96_WARMUP_LOCK:
+        if _SURF96_WARMED:
+            return
+        t = np.logspace(-1.2, 0.2, 12)
+        d = np.array([0.005, 0.01, 0.02, 0.05], dtype=np.float64)
+        vs = np.array([0.22, 0.35, 0.55, 0.85], dtype=np.float64)
+        vp = vs * 1.73
+        rho = 0.54 * vp + 0.25
+        for mode_id in (0, 1):
+            try:
+                surf96(t, d, vp, vs, rho, mode=mode_id, itype=0)
+            except Exception:
+                pass
+        _SURF96_WARMED = True
 
 
 def forward_p(model_params, nd, period_dict, obs_dict):
