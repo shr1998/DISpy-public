@@ -531,6 +531,40 @@ class TestGuiPickAndInvFixes(unittest.TestCase):
             self.assertEqual(np.sign(res["peak_velocity"]), np.sign(target_v))
             self.assertLess(abs(abs(res["peak_velocity"]) - abs(target_v)) / abs(target_v), 0.05)
 
+    def test_inv_window_channel_input_uses_channel_numbers(self):
+        disp_curve = np.column_stack((np.linspace(4.0, 20.0, 12), np.linspace(450.0, 240.0, 12)))
+        params = _ensure_default_inv_params({"step": 10})
+
+        win_offset = inv_Window(
+            params,
+            {"400": disp_curve, "410": disp_curve, "420": disp_curve},
+            lambda _m: None,
+            lambda _p: None,
+        )
+        try:
+            self.assertEqual(win_offset.picchose_disp.text(), "400")
+            self.assertEqual(win_offset._resolve_task_id_from_text("420", show_error=False), 2)
+            self.assertIsNone(win_offset._resolve_task_id_from_text("405", show_error=False))
+            self.assertIsNone(win_offset._resolve_task_id_from_text("1", show_error=False))
+            win_offset.pic_num = 2
+            win_offset._trigger_render()
+            self.assertEqual(win_offset.picchose_disp.text(), "420")
+        finally:
+            win_offset.close()
+
+        win_zero = inv_Window(
+            params,
+            {str(i * 10): disp_curve for i in range(15)},
+            lambda _m: None,
+            lambda _p: None,
+        )
+        try:
+            self.assertEqual(win_zero.picchose_disp.text(), "0")
+            self.assertEqual(win_zero._resolve_task_id_from_text("10", show_error=False), 1)
+            self.assertEqual(win_zero._resolve_task_id_from_text("20", show_error=False), 2)
+        finally:
+            win_zero.close()
+
 
 if __name__ == "__main__":
     unittest.main()
