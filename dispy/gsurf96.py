@@ -798,7 +798,14 @@ def getsol(t1, c1, clow, dc, cm, betmx, ifirst, del1st, d, a, b, rho, ifunc, llw
     idir = -1.0 if not ifirst and np.sign(del1st) * np.sign(del1) < 0.0 else 1.0
 
     # idir indicates the direction of the search for the true phase velocity from the initial estimate
+    nstep = 0
+    iret = False
     while True:
+        nstep += 1
+        if nstep > 2000:
+            iret = True
+            break
+
         c2 = c1 + idir * dc
 
         if c2 <= clow:
@@ -807,16 +814,19 @@ def getsol(t1, c1, clow, dc, cm, betmx, ifirst, del1st, d, a, b, rho, ifunc, llw
         else:
             omega = twopi / t1
             del2 = dltar(omega / c2, omega, d, a, b, rho, ifunc, llw)
+            if not np.isfinite(del2):
+                iret = True
+                break
 
             if np.sign(del1) != np.sign(del2):
                 c1 = nevill(t1, c1, c2, del1, del2, d, a, b, rho, ifunc, llw)
-                iret = c1 > betmx
+                iret = (c1 > betmx) or (not np.isfinite(c1))
                 break
 
             c1 = c2
             del1 = del2
 
-            iret = betmx + dc <= c1 < cm
+            iret = (c1 >= betmx + dc) or (not np.isfinite(c1))
             if iret:
                 break
 

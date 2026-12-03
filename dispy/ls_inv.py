@@ -37,6 +37,7 @@ def random_initial_models_monotonic_perturb(
     jump_prob=0.55,
     jump_scale=(0.04, 0.16),
     rng=None,
+    enforce_monotonic=True,
 ):
     """
     鍦?base_model 闄勮繎鍋?卤 鎵板姩
@@ -67,12 +68,13 @@ def random_initial_models_monotonic_perturb(
 
         # 3. near-monotonic safeguard:
         # allow a tiny local drop, only correct clear inversions
-        for i in range(1, len(m)):
-            if m[i] < (m[i - 1] - drop_tol):
-                m[i] = min(
-                    max(m[i - 1] - drop_tol + min_inc, low[i]),
-                    up[i],
-                )
+        if enforce_monotonic:
+            for i in range(1, len(m)):
+                if m[i] < (m[i - 1] - drop_tol):
+                    m[i] = min(
+                        max(m[i - 1] - drop_tol + min_inc, low[i]),
+                        up[i],
+                    )
 
         models.append(m)
 
@@ -97,6 +99,7 @@ def invert_surf96_adaptive_mc(
     d_low_bound=None,
     d_up_bound=None,
     stop_flag=None,
+    mono_weight=0.12,
 ):
     if str(inv_object).lower() == "vsandd":
         return invert_surf96_vsandd_mc(
@@ -117,6 +120,7 @@ def invert_surf96_adaptive_mc(
             scale_decay=scale_decay,
             inv_object=inv_object,
             stop_flag=stop_flag,
+            mono_weight=(0.15 if float(mono_weight) == 0.12 else float(mono_weight)),
         )
 
     rng = np.random.default_rng()
@@ -152,6 +156,7 @@ def invert_surf96_adaptive_mc(
             nstart,
             scale,
             rng=rng,
+            enforce_monotonic=(float(mono_weight) > 0.0),
         )
 
         improved = False
@@ -165,7 +170,7 @@ def invert_surf96_adaptive_mc(
                     misfit_multimode,
                     x0=x0,
                     args=(nd, period_dict_t, obs_dict_t,
-                          callback_plotdata, ti, res_cb),
+                          callback_plotdata, ti, res_cb, 0.1, 1e-8, float(mono_weight)),
                     bounds=(low_arr, up_arr),
                     method="dogbox",
                     diff_step=1e-2,
@@ -216,6 +221,7 @@ def invert_surf96_adaptive_mc(
                     nstart,
                     scale * 0.5,
                     rng=rng,
+                    enforce_monotonic=(float(mono_weight) > 0.0),
                 )
 
                 improved = False
@@ -229,7 +235,7 @@ def invert_surf96_adaptive_mc(
                             misfit_multimode,
                             x0=x0,
                             args=(nd, period_dict, obs_dict,
-                                  callback_plotdata, ti, res_cb),
+                                  callback_plotdata, ti, res_cb, 0.1, 1e-8, float(mono_weight)),
                             bounds=(low_arr, up_arr),
                             method="trf",
                             tr_solver='lsmr',
@@ -291,6 +297,7 @@ def invert_surf96_adaptive_mc(
                 mm_nstart,
                 mm_scale,
                 rng=rng,
+                enforce_monotonic=(float(mono_weight) > 0.0),
             )
 
             for x0 in init_models:
@@ -301,7 +308,7 @@ def invert_surf96_adaptive_mc(
                     res = least_squares(
                         misfit_multimode,
                         x0=x0,
-                        args=(nd, period_stage, obs_stage, callback_plotdata, ti, res_cb),
+                        args=(nd, period_stage, obs_stage, callback_plotdata, ti, res_cb, 0.1, 1e-8, float(mono_weight)),
                         bounds=(low_arr, up_arr),
                         method="trf",
                         tr_solver="lsmr",
@@ -370,6 +377,7 @@ def _misfit_multimode_vsandd(
     obs_dict,
     rec_cb,
     eps=1e-8,
+    mono_weight=0.15,
 ):
     vs_model = np.asarray(model_params[:n_vs], dtype=float)
     thickness_model = np.asarray(model_params[n_vs:], dtype=float)
@@ -398,11 +406,11 @@ def _misfit_multimode_vsandd(
         residuals.append(r)
 
     # Vs soft monotonic (allow small drop)
-    if vs_model.size >= 2:
+    if vs_model.size >= 2 and float(mono_weight) > 0.0:
         dvs = np.diff(vs_model)
         mono_viol = np.maximum(0.0, -(dvs + 8e-3))
         if mono_viol.size > 0:
-            residuals.append(0.15 * (mono_viol / 0.02))
+            residuals.append(float(mono_weight) * (mono_viol / 0.02))
 
     # Thickness smoothness/stability (soft)
     if thickness_model.size >= 2:
@@ -438,6 +446,7 @@ def invert_surf96_vsandd_mc(
     scale_decay=0.8,
     inv_object="vsandd",
     stop_flag=None,
+    mono_weight=0.15,
 ):
     rng = np.random.default_rng()
     res_cb = ResidualCallback()
@@ -476,7 +485,13 @@ def invert_surf96_vsandd_mc(
             break
         improved = False
         init_vs_list = random_initial_models_monotonic_perturb(
-            x_best[:n_vs], lb_vs, ub_vs, nstart, scale=cur_scale, rng=rng
+            x_best[:n_vs],
+            lb_vs,
+            ub_vs,
+            nstart,
+            scale=cur_scale,
+            rng=rng,
+            enforce_monotonic=(float(mono_weight) > 0.0),
         )
         for vs_seed in init_vs_list:
             if stop_flag is not None and stop_flag():
@@ -488,7 +503,7 @@ def invert_surf96_vsandd_mc(
                 res = least_squares(
                     _misfit_multimode_vsandd,
                     x0=x0,
-                    args=(n_vs, period_dict, obs_dict, res_cb),
+                    args=(n_vs, period_dict, obs_dict, res_cb, 1e-8, float(mono_weight)),
                     bounds=(lb, ub),
                     method="trf",
                     tr_solver="lsmr",
@@ -722,6 +737,7 @@ def misfit_multimode(
     rec_cb,
     delta=0.1,
     eps=1e-8,
+    mono_weight=0.12,
 ):
     """
     澶氶樁棰戞暎 residual锛堝伐绋嬪瀷锛岄€傜敤浜?MC / adaptive MC锛?
@@ -781,12 +797,12 @@ def misfit_multimode(
     # keep the model mostly monotonic, but allow tiny local drops/jumps.
     vs = np.asarray(model_params, dtype=float)
     reg_terms = []
-    if vs.size >= 2:
+    if vs.size >= 2 and float(mono_weight) > 0.0:
         dvs = np.diff(vs)
         allow_drop = 8e-3  # km/s, allow small local inversion
         mono_viol = np.maximum(0.0, -(dvs + allow_drop))
         if mono_viol.size > 0:
-            reg_terms.append(0.12 * (mono_viol / 0.02))
+            reg_terms.append(float(mono_weight) * (mono_viol / 0.02))
 
     if vs.size >= 3:
         dd = np.diff(vs, n=2)

@@ -14,6 +14,12 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from dispy.gsurf96 import surf96
+from dispy.ls_inv import (
+    ResidualCallback,
+    invert_surf96_adaptive_mc,
+    misfit_multimode,
+    random_initial_models_monotonic_perturb,
+)
 from dispy.main import (
     InteractiveDispPlot,
     MainWindow,
@@ -322,6 +328,74 @@ class TestGuiPickAndInvFixes(unittest.TestCase):
         self.app.processEvents()
         self.assertEqual(finished, [0])
         self.assertEqual(len(errored), 1)
+
+    def test_gsurf96_getsol_terminates_on_strong_lvl_and_higher_mode(self):
+        thickness = np.array([0.005, 0.005, 0.005, 0.006, 0.009, 0.015], dtype=float)
+        vs = np.array([0.40, 0.24, 0.24, 0.38, 0.55, 0.72], dtype=float)
+        vp = vs * 1.73
+        rho = 0.54 * vp + 0.25
+        periods = 1.0 / np.linspace(5.0, 24.0, 12)
+
+        c_m0 = surf96(periods, thickness, vp, vs, rho, mode=0, itype=0, ifunc=2)
+        c_m1 = surf96(periods, thickness, vp, vs, rho, mode=1, itype=0, ifunc=2)
+
+        self.assertEqual(c_m0.shape, (12,))
+        self.assertEqual(c_m1.shape, (12,))
+        self.assertTrue(np.all(np.isfinite(c_m0)))
+        self.assertTrue(np.all(c_m0 > 0.0))
+        self.assertTrue(np.all(np.isfinite(c_m1)))
+
+    def test_ls_inv_mono_weight_zero_disables_monotonic_penalty_and_allows_lvl(self):
+        d_lvl = np.array([0.005, 0.006, 0.008, 0.012], dtype=float)
+        vs_lvl = np.array([0.36, 0.24, 0.42, 0.60], dtype=float)
+        vp_lvl = vs_lvl * 1.73
+        rho_lvl = 0.54 * vp_lvl + 0.25
+        periods = 1.0 / np.linspace(5.0, 22.0, 10)
+        c_obs = surf96(periods, d_lvl, vp_lvl, vs_lvl, rho_lvl, mode=0, itype=0, ifunc=2)
+
+        period_dict = {0: periods}
+        obs_dict = {0: c_obs}
+        rec_cb = ResidualCallback()
+
+        r_default = misfit_multimode(
+            vs_lvl, d_lvl, period_dict, obs_dict, lambda _m, _t: None, 0, rec_cb, mono_weight=0.12
+        )
+        r_nomono = misfit_multimode(
+            vs_lvl, d_lvl, period_dict, obs_dict, lambda _m, _t: None, 0, rec_cb, mono_weight=0.0
+        )
+        self.assertLess(len(r_nomono), len(r_default))
+        self.assertLess(float(np.linalg.norm(r_nomono)), float(np.linalg.norm(r_default)))
+
+        low = np.full_like(vs_lvl, 0.12)
+        up = np.full_like(vs_lvl, 0.90)
+        pert_free = random_initial_models_monotonic_perturb(
+            vs_lvl, low, up, nstart=4, scale=0.01, rng=np.random.default_rng(0), enforce_monotonic=False
+        )
+        pert_mono = random_initial_models_monotonic_perturb(
+            vs_lvl, low, up, nstart=4, scale=0.01, rng=np.random.default_rng(0), enforce_monotonic=True
+        )
+        self.assertTrue(all(m[1] < m[0] - 0.05 for m in pert_free))
+        self.assertTrue(all(m[1] >= m[0] - 0.008 - 1e-9 for m in pert_mono))
+
+        best = invert_surf96_adaptive_mc(
+            np.array([0.34, 0.26, 0.40, 0.58], dtype=float),
+            d_lvl,
+            period_dict,
+            obs_dict,
+            low,
+            up,
+            lambda _m, _t: None,
+            lambda _t: None,
+            0,
+            nstart=2,
+            n_round=1,
+            init_scale=0.08,
+            scale_decay=0.5,
+            mono_weight=0.0,
+        )
+        self.assertEqual(best["model"].shape, (4,))
+        self.assertTrue(np.all(np.isfinite(best["model"])))
+        self.assertTrue(np.isfinite(best["loss"]))
 
 
 if __name__ == "__main__":
