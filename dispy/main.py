@@ -2649,7 +2649,9 @@ class inv_Window(QMainWindow, inv_w):
         self.reinvert_btn.clicked.connect(self.reinvert_selected_task)
         self.horizontalLayout.addWidget(self.reinvert_btn)
         if self.disp_temp_all:
-            self.picchose_disp.setText('0')
+            first_ch = self._channel_label_for_task(0)
+            self.picchose_disp.setText(first_ch)
+            self.picchose_disp.setPlaceholderText(first_ch)
         else:
             self.picchose_disp.clear()
             self.picchose_disp.setPlaceholderText("No picked dispersion data")
@@ -3115,12 +3117,28 @@ class inv_Window(QMainWindow, inv_w):
             self.populate_table()
         print(f"[INIT MODEL] using init_model_depth={init_model_depth}")
 
+    def _channel_label_for_task(self, task_id):
+        channel_items = list(getattr(self, "channel_name", []) or list(self.disp_temp_all.keys()))
+        idx = int(task_id)
+        if 0 <= idx < len(channel_items):
+            return str(channel_items[idx])
+        return str(idx)
+
     def _resolve_task_id_from_text(self, text=None, show_error=False):
         raw_text = self.picchose_disp.text().strip() if text is None else str(text).strip()
         if not raw_text:
             if show_error:
-                QMessageBox.warning(self, "Notice", "Enter an inversion index or channel number.")
+                QMessageBox.warning(self, "Notice", "Enter a channel number.")
             return None
+
+        channel_items = [str(v) for v in (getattr(self, "channel_name", None) or list(self.disp_temp_all.keys()))]
+        if not channel_items:
+            if show_error:
+                QMessageBox.warning(self, "Notice", "No picked dispersion channels are available.")
+            return None
+
+        if raw_text in channel_items:
+            return int(channel_items.index(raw_text))
 
         try:
             value = int(float(raw_text))
@@ -3129,17 +3147,19 @@ class inv_Window(QMainWindow, inv_w):
                 QMessageBox.warning(self, "Notice", f"Invalid channel input: {raw_text}")
             return None
 
-        n_tasks = len(self.disp_temp_all)
-        if 0 <= value < n_tasks:
-            return int(value)
-
-        channel_items = [str(v) for v in getattr(self, "channel_name", list(self.disp_temp_all.keys()))]
-        value_str = str(value)
-        if value_str in channel_items:
-            return int(channel_items.index(value_str))
+        for idx, ch in enumerate(channel_items):
+            try:
+                if int(float(ch)) == value:
+                    return int(idx)
+            except (TypeError, ValueError):
+                continue
 
         if show_error:
-            QMessageBox.warning(self, "Notice", f"Channel {raw_text} is outside the inversion range.")
+            QMessageBox.warning(
+                self,
+                "Notice",
+                f"Channel {raw_text} is outside available channels ({channel_items[0]}..{channel_items[-1]}).",
+            )
         return None
 
     def _extract_target_for_task(self, task_id):
@@ -3394,7 +3414,7 @@ class inv_Window(QMainWindow, inv_w):
         if bool(self.params.get("ls", True)):
             _warmup_surf96_safe()
         self.pic_num = int(task_id)
-        self.picchose_disp.setText(str(self.pic_num))
+        self.picchose_disp.setText(self._channel_label_for_task(self.pic_num))
         self._start_inversion_task(task_id, prefer_existing_result=True, manual=True)
 
     def start_new_task(self):
@@ -3651,7 +3671,7 @@ class inv_Window(QMainWindow, inv_w):
         """触发渲染流程：更新显示框并调用异步渲染任务"""
         # 更新显示的台站编号
         if not self.picchose_disp.hasFocus():
-            self.picchose_disp.setText(str(self.pic_num))
+            self.picchose_disp.setText(self._channel_label_for_task(self.pic_num))
         # try:
         self.plot_disp()
         # 如果存在额外数据则启动 picked 渲染任务
