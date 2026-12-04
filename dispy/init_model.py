@@ -144,6 +144,12 @@ def make_models(
     alpha=0.4,
     is_period=False,
 ):
+    max_depth = float(max_depth)
+    num_layers = int(num_layers)
+    vs_step = float(vs_step)
+    alpha = float(alpha)
+    if num_layers <= 0 or max_depth <= 0 or vs_step <= 0 or alpha <= 0:
+        raise ValueError("max_depth, num_layers, vs_step, and alpha must be positive.")
 
     models = {}
     valid_curves = {}
@@ -156,7 +162,7 @@ def make_models(
         if arr0.ndim != 2 or arr0.shape[1] < 2 or arr0.shape[0] < 2:
             continue
         arr0 = arr0[:, :2]
-        mask0 = np.isfinite(arr0[:, 0]) & np.isfinite(arr0[:, 1])
+        mask0 = np.isfinite(arr0[:, 0]) & np.isfinite(arr0[:, 1]) & (arr0[:, 0] > 0) & (arr0[:, 1] > 0)
         arr0 = arr0[mask0]
         if arr0.shape[0] < 2:
             continue
@@ -207,14 +213,17 @@ def make_models(
         y_new = (1.0 - w) * y_left + w * y_right
         return np.column_stack((x_new, y_new))
 
-    for key, arr in data.items():
+    layer_depth = (np.arange(num_layers, dtype=float) + 0.5) * (max_depth / num_layers)
+    thickness = np.full(num_layers, max_depth / num_layers, dtype=float)
+    H = thickness / 1000.0
 
-        arr = np.asarray(arr, dtype=float)
+    for key, raw_arr in data.items():
+        arr = np.asarray(raw_arr, dtype=float)
         if arr.ndim != 2 or arr.shape[1] < 2:
             arr = np.empty((0, 2), dtype=float)
         else:
             arr = arr[:, :2]
-            arr = arr[np.isfinite(arr[:, 0]) & np.isfinite(arr[:, 1])]
+            arr = arr[np.isfinite(arr[:, 0]) & np.isfinite(arr[:, 1]) & (arr[:, 0] > 0) & (arr[:, 1] > 0)]
 
         if arr.shape[0] < 2:
             neighbor_arr = _neighbor_curve(key)
@@ -235,86 +244,56 @@ def make_models(
         else:
             f = x
 
-        mask = np.isfinite(f) & np.isfinite(c) & (f > 0)
+        mask = np.isfinite(f) & np.isfinite(c) & (f > 0) & (c > 0)
         f = f[mask]
         c = c[mask]
 
         # =========================
         # 2️⃣ 深度映射
         # =========================
-        depth = alpha * c / f
-
-        mask = np.isfinite(depth) & (depth >= 0) & (depth <= max_depth)
-        depth = depth[mask]
-        c = c[mask]
-        if depth.size == 0 or c.size == 0:
-            c_valid = np.asarray(arr[:, 1], dtype=float)
-            c_valid = c_valid[np.isfinite(c_valid)]
-            c0 = float(np.nanmedian(c_valid)) if c_valid.size else max(float(vs_step) * 4.0, 200.0)
+        depth_all = alpha * c / f
+        mask_d = np.isfinite(depth_all) & (depth_all >= 0) & (depth_all <= max_depth)
+        depth = depth_all[mask_d]
+        c_d = c[mask_d]
+        if depth.size == 0 or c_d.size == 0:
+            c0 = float(np.nanmedian(c)) if c.size else max(float(vs_step) * 4.0, 200.0)
             depth = np.array([0.0, float(max_depth)], dtype=float)
-            c = np.array([c0 * 0.95, c0 * 1.05], dtype=float)
-
-        # 排序
-        idx = np.argsort(depth)
-        depth = depth[idx]
-        c = c[idx]
-        if depth.size == 1:
-            depth = np.array([0.0, float(max_depth)], dtype=float)
-            c = np.array([float(c[0]), float(c[0])], dtype=float)
-
-        # =========================
-        # 3️⃣ 层深
-        # =========================
-        layer_depth = np.linspace(0, max_depth, num_layers)
+            c_d = np.array([c0 * 0.95, c0 * 1.05], dtype=float)
+        else:
+            idx = np.argsort(depth)
+            depth = depth[idx]
+            c_d = c_d[idx]
+            if depth.size == 1:
+                depth = np.array([0.0, float(max_depth)], dtype=float)
+                c_d = np.array([float(c_d[0]), float(c_d[0])], dtype=float)
 
         # =========================
-        # 4️⃣ 插值
+        # 3️⃣ 层深（真实层中心） & 插值 & 边界保持平滑
         # =========================
-        Vs = np.interp(layer_depth, depth, c)
+        Vs = np.interp(layer_depth, depth, c_d)
+        if num_layers >= 3:
+            Vs_smooth = np.convolve(np.pad(Vs, 1, mode='edge'), np.ones(3) / 3.0, mode='valid')
+        else:
+            Vs_smooth = Vs.copy()
 
-        # =========================
-        # 5️⃣ 强平滑（关键）
-        # =========================
-        # 移动平均
-        window = 3
-        Vs_smooth = np.convolve(Vs, np.ones(window)/window, mode='same')
-
-        # =========================
-        # 6️⃣ 单调化（弱约束）
-        # =========================
-        depth_ratio = layer_depth / max(max_depth, 1.0)
-        deep_ref = max(float(np.max(c)), 600.0)
-        deep_floor = np.interp(
-            depth_ratio,
-            [0.0, 0.35, 0.65, 1.0],
-            [float(np.min(c)) * 0.95, float(np.min(c)) * 1.00, deep_ref * 0.90, deep_ref * 1.05],
-        )
-        Vs_smooth = np.maximum(Vs_smooth, deep_floor)
-
+        # Gentle downward non-collapse guard without artificial deep minimum velocity walls
         for i in range(1, len(Vs_smooth)):
-            if Vs_smooth[i] < Vs_smooth[i-1] * 0.9:
-                Vs_smooth[i] = Vs_smooth[i-1] * 0.9
+            if Vs_smooth[i] < Vs_smooth[i - 1] * 0.9:
+                Vs_smooth[i] = Vs_smooth[i - 1] * 0.9
+
+        max_mapped_d = float(np.max(depth))
+        if max_mapped_d < max_depth:
+            deep_idx = layer_depth > max_mapped_d
+            if np.any(deep_idx):
+                base_v = float(np.max(Vs_smooth[~deep_idx])) if np.any(~deep_idx) else float(Vs_smooth[-1])
+                extrap = base_v * (1.0 + 0.15 * (layer_depth[deep_idx] - max_mapped_d) / max(max_depth - max_mapped_d, 1.0))
+                Vs_smooth[deep_idx] = np.maximum(Vs_smooth[deep_idx], extrap)
 
         # =========================
-        # 7️⃣ 转换为 min/max（收紧范围）
+        # 4️⃣ 转换为 min/max（由频散剖面自身决定，无硬深部下界墙）
         # =========================
-        Vs_min = np.round(Vs_smooth * 0.5 / vs_step) * vs_step
-        Vs_max = np.round(Vs_smooth * 1.9 / vs_step) * vs_step
-
-        deep_min_floor = np.interp(
-            depth_ratio,
-            [0.0, 0.35, 0.65, 1.0],
-            [vs_step, 300.0, 550.0, 700.0],
-        )
-        Vs_min = np.maximum(Vs_min, np.round(deep_min_floor / vs_step) * vs_step)
-        Vs_min = np.maximum(Vs_min, vs_step)
-        Vs_max = np.maximum(Vs_max, Vs_min + 2 * vs_step)
-
-        # =========================
-        # 8️⃣ 厚度
-        # =========================
-        thickness = np.full(num_layers, max_depth / num_layers)
-        H = thickness / 1000.0
+        Vs_min = np.maximum(np.round(Vs_smooth * 0.55 / vs_step) * vs_step, float(vs_step))
+        Vs_max = np.maximum(np.round(Vs_smooth * 1.9 / vs_step) * vs_step, Vs_min + 2.0 * vs_step)
 
         models[key] = np.vstack([Vs_min, Vs_max, H, H]).T.astype(float)
 
