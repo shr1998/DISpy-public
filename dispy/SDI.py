@@ -65,19 +65,31 @@ def model_pre(obs, dd, model_num, ):
 
 def _extract_cf_arrays(target):
     """Extract clean sorted (c_mps, f_hz) 1D float64 arrays from DISpy GUI target."""
-    if isinstance(target, (list, tuple)) and len(target) >= 2:
-        c_raw = np.asarray(target[0], dtype=np.float64).reshape(-1)
-        f_raw = np.asarray(target[1], dtype=np.float64).reshape(-1)
-    else:
+    c_raw = None
+    f_raw = None
+    if isinstance(target, (list, tuple)) and len(target) == 2:
+        c_try = np.asarray(target[0], dtype=np.float64)
+        f_try = np.asarray(target[1], dtype=np.float64)
+        if c_try.ndim == 1 and f_try.ndim == 1 and not (c_try.size == 2 and f_try.size == 2):
+            c_raw = c_try.reshape(-1)
+            f_raw = f_try.reshape(-1)
+
+    if c_raw is None or f_raw is None:
         arr = np.asarray(target, dtype=np.float64)
-        if arr.ndim == 2 and arr.shape[0] >= 2:
+        if arr.ndim != 2 or arr.shape[0] < 2 or arr.shape[1] < 2:
+            raise ValueError(f"Unsupported AD target shape: {arr.shape}")
+        if arr.shape[0] == 2 and arr.shape[1] != 2:
             c_raw = arr[0].reshape(-1)
             f_raw = arr[1].reshape(-1)
-        elif arr.ndim == 2 and arr.shape[1] >= 2:
+        elif arr.shape[1] == 2 and arr.shape[0] != 2:
             c_raw = arr[:, 0].reshape(-1)
             f_raw = arr[:, 1].reshape(-1)
+        elif arr.shape[0] <= arr.shape[1]:
+            c_raw = arr[0].reshape(-1)
+            f_raw = arr[1].reshape(-1)
         else:
-            raise ValueError(f"Unsupported AD target shape: {arr.shape}")
+            c_raw = arr[:, 0].reshape(-1)
+            f_raw = arr[:, 1].reshape(-1)
 
     n = min(c_raw.size, f_raw.size)
     c_raw = c_raw[:n]
@@ -115,12 +127,22 @@ def _resample_logf_cf(c_mps, f_hz, n_points=24):
     return c_new, f_new
 
 
-def _verify_candidates_surf96(vs_cands_kms, h_km, f_obs, c_obs_mps, initial_method="Brocher", top_k=8):
+def _verify_candidates_surf96(
+    vs_cands_kms,
+    h_km,
+    f_obs,
+    c_obs_mps,
+    initial_method="Brocher",
+    top_k=16,
+    smooth_tie_weight=0.05,
+):
     """Lightweight fundamental-mode forward verification using gsurf96 on top-K AD candidates."""
     cands = np.asarray(vs_cands_kms, dtype=np.float64)
     if cands.ndim == 1:
         cands = cands[None, :]
-    h_arr = np.maximum(np.asarray(h_km, dtype=np.float64).reshape(-1), 1.0e-4)
+    h_raw = np.maximum(np.asarray(h_km, dtype=np.float64), 1.0e-4)
+    if h_raw.ndim > 2:
+        raise ValueError(f"Unsupported thickness array shape: {h_raw.shape}")
     f_arr = np.maximum(np.asarray(f_obs, dtype=np.float64).reshape(-1), 1.0e-4)
     c_ref = np.asarray(c_obs_mps, dtype=np.float64).reshape(-1)
     if f_arr.size == 0 or cands.shape[0] == 0:
@@ -134,9 +156,16 @@ def _verify_candidates_surf96(vs_cands_kms, h_km, f_obs, c_obs_mps, initial_meth
 
     best_idx = 0
     best_rmse = float("inf")
+    best_obj = float("inf")
+    tie_w = float(smooth_tie_weight)
     limit = min(int(top_k), cands.shape[0])
     for idx in range(limit):
         vs_k = np.ascontiguousarray(np.maximum(cands[idx], 0.05), dtype=np.float64)
+        h_k = (
+            np.ascontiguousarray(h_raw[idx].reshape(-1), dtype=np.float64)
+            if h_raw.ndim == 2
+            else np.ascontiguousarray(h_raw.reshape(-1), dtype=np.float64)
+        )
         if method == "brocher":
             vp_k = 0.9409 + 2.0947 * vs_k - 0.8206 * vs_k ** 2 + 0.2683 * vs_k ** 3 - 0.0251 * vs_k ** 4
             rho_k = 1.6612 * vp_k - 0.4721 * vp_k ** 2 + 0.0671 * vp_k ** 3 - 0.0043 * vp_k ** 4 + 0.000106 * vp_k ** 5
@@ -146,7 +175,7 @@ def _verify_candidates_surf96(vs_cands_kms, h_km, f_obs, c_obs_mps, initial_meth
         try:
             c_pred = surf96(
                 t_sorted,
-                h_arr,
+                h_k,
                 np.ascontiguousarray(vp_k, dtype=np.float64),
                 vs_k,
                 np.ascontiguousarray(rho_k, dtype=np.float64),
@@ -156,12 +185,32 @@ def _verify_candidates_surf96(vs_cands_kms, h_km, f_obs, c_obs_mps, initial_meth
             c_pred_mps = np.asarray(c_pred, dtype=np.float64).reshape(-1)[inv_t] * 1000.0
             if np.all(np.isfinite(c_pred_mps)) and np.all(c_pred_mps > 0.0):
                 rmse = float(np.sqrt(np.mean((c_pred_mps - c_ref) ** 2)))
-                if rmse < best_rmse:
+                curv_rms = (
+                    float(np.sqrt(np.mean(np.diff(vs_k * 1000.0, n=2) ** 2)))
+                    if (vs_k.size >= 3 and tie_w > 0.0)
+                    else 0.0
+                )
+                obj = rmse + tie_w * curv_rms
+                if obj < best_obj:
+                    best_obj = obj
                     best_rmse = rmse
                     best_idx = idx
         except Exception:
             continue
     return best_idx, best_rmse
+
+
+def _project_vs_layers(beta_tensor, lb_t, ub_t, inv_object):
+    """Clamp Vs within explicit [lb_t, ub_t] while enforcing adjacent-layer stability bounds."""
+    beta_tensor.copy_(torch.nan_to_num(beta_tensor, nan=0.0, posinf=0.0, neginf=0.0).clamp_(min=lb_t, max=ub_t))
+    if beta_tensor.shape[1] > 1:
+        max_rel_drop = 0.16 if str(inv_object).lower() == "vs" else 0.12
+        rise_cap = 1.35 if str(inv_object).lower() == "vs" else 1.28
+        for j in range(1, beta_tensor.shape[1]):
+            prev = beta_tensor[:, j - 1]
+            floor = torch.clamp(prev * (1.0 - max_rel_drop), min=lb_t[:, j], max=ub_t[:, j])
+            ceil = torch.clamp(prev * rise_cap, min=floor, max=ub_t[:, j])
+            beta_tensor[:, j] = torch.clamp(beta_tensor[:, j], min=floor, max=ceil)
 
 
 def _get_param(para, key, default):
@@ -170,18 +219,17 @@ def _get_param(para, key, default):
     return getattr(para, key, default)
 
 
-def _compute_reg_loss(beta, d=None, inv_object="vs"):
-    """Soft-monotonicity and curvature regularization matching ls_inv."""
+def _compute_reg_loss(beta, d=None, inv_object="vs", smooth_weight=0.015):
+    """Soft-monotonicity and Tikhonov second-difference curvature regularization."""
     if beta.shape[1] >= 2:
         dvs = beta[:, 1:] - beta[:, :-1]
         mono_viol = torch.relu(-dvs - 0.008)
-        reg = torch.mean((mono_viol / 0.02) ** 2, dim=1)
+        reg = 0.02 * torch.mean((mono_viol / 0.02) ** 2, dim=1)
     else:
         reg = torch.zeros(beta.shape[0], dtype=beta.dtype, device=beta.device)
-    if beta.shape[1] >= 3:
+    if beta.shape[1] >= 3 and float(smooth_weight) > 0.0:
         curv = beta[:, 2:] - 2.0 * beta[:, 1:-1] + beta[:, :-2]
-        reg = reg + 0.2 * torch.mean((curv / 0.05) ** 2, dim=1)
-    reg = 0.02 * reg
+        reg = reg + float(smooth_weight) * torch.mean((curv / 0.05) ** 2, dim=1)
     if d is not None and str(inv_object).lower() == "vsandd" and d.shape[1] > 1:
         d_scale = torch.clamp(d[:, :-1].abs(), min=1.0e-3)
         reg = reg + 0.006 * torch.mean(((d[:, 1:] - d[:, :-1]) / d_scale) ** 2, dim=1)
@@ -298,17 +346,7 @@ class grad_cal():
 
     def _project_parameters(self, model, lower_b, upper_b, layer_mindepth=None, layer_maxdepth=None):
         with torch.no_grad():
-            model.beta.data = torch.nan_to_num(model.beta.data, nan=0.0, posinf=0.0, neginf=0.0)
-            model.beta.data.clip_(min=lower_b, max=upper_b)
-            if model.beta.data.shape[1] > 1:
-                max_rel_drop = 0.16 if self.inv_object == "vs" else 0.12
-                rise_cap = 1.35 if self.inv_object == "vs" else 1.28
-                for j in range(1, model.beta.data.shape[1]):
-                    prev = model.beta.data[:, j - 1]
-                    floor = prev * (1.0 - max_rel_drop)
-                    ceil = torch.minimum(prev * rise_cap, upper_b[:, j])
-                    model.beta.data[:, j] = torch.maximum(model.beta.data[:, j], floor)
-                    model.beta.data[:, j] = torch.minimum(model.beta.data[:, j], ceil)
+            _project_vs_layers(model.beta.data, lower_b, upper_b, self.inv_object)
             if self.inv_object == "vsandd" and hasattr(model, "d"):
                 model.d.data = torch.nan_to_num(model.d.data, nan=0.0, posinf=0.0, neginf=0.0)
                 model.d.data.clip_(min=layer_mindepth, max=layer_maxdepth)
@@ -394,9 +432,10 @@ class grad_cal():
         # 4. 反演边界条件
         # =========================
         layer_min, layer_max, layer_mindepth, layer_maxdepth = self._layer_bounds(layer_definitions, model_num)
-        layer_max = torch.maximum(layer_max, layer_min + 1e-3)
-        lower_b = torch.minimum(torch.maximum(layer_min, (self.vsrange[0] * beta).to(self.device)), layer_max - 1e-3)
-        upper_b = torch.maximum(torch.minimum(layer_max, (self.vsrange[1] * beta).to(self.device)), lower_b + 1e-3)
+        layer_max = torch.maximum(layer_max, layer_min)
+        beta_ref = beta.to(self.device)
+        lower_b = torch.clamp(float(self.vsrange[0]) * beta_ref, min=layer_min, max=layer_max)
+        upper_b = torch.clamp(float(self.vsrange[1]) * beta_ref, min=lower_b, max=layer_max)
         layer_mindepth = torch.maximum(layer_mindepth, torch.ones_like(layer_mindepth) * 1e-3)
 
         # =========================
@@ -569,6 +608,7 @@ def _grad_cal_inv_pro_stable(
     model_num = max(1, int(_get_param(self.inv_para, "model_num", 64)))
     iter_max = max(1, int(_get_param(self.inv_para, "iter_max", 100)))
     self.inv_object = str(_get_param(self.inv_para, "inv_object", "vs")).strip().lower()
+    smooth_weight = float(_get_param(self.inv_para, "smooth_weight", 0.015))
 
     models = monte_carlo_sampling(
         layer_params=layer_definitions,
@@ -595,19 +635,21 @@ def _grad_cal_inv_pro_stable(
 
         layer_min, layer_max, layer_mindepth, layer_maxdepth = self._layer_bounds(layer_definitions, model_num)
         layer_min = layer_min.to(run_device)
-        layer_max = torch.maximum(layer_max.to(run_device), layer_min + 1e-3)
+        layer_max = torch.maximum(layer_max.to(run_device), layer_min)
         layer_mindepth = torch.maximum(layer_mindepth.to(run_device), torch.ones_like(d_dev) * 1.0e-3)
         layer_maxdepth = layer_maxdepth.to(run_device)
 
-        lower_b = torch.minimum(torch.maximum(layer_min, float(self.vsrange[0]) * beta_dev), layer_max - 1e-3)
-        upper_b = torch.maximum(torch.minimum(layer_max, float(self.vsrange[1]) * beta_dev), lower_b + 1e-3)
+        lower_b = torch.clamp(float(self.vsrange[0]) * beta_dev, min=layer_min, max=layer_max)
+        upper_b = torch.clamp(float(self.vsrange[1]) * beta_dev, min=lower_b, max=layer_max)
 
         # Prevent shallow surface layer from slipping into higher-mode roots
         if self.inv_object == "vs" and lower_b.shape[1] >= 1:
             surf_floor = 0.85 * float(np.min(self.c_obs_mps)) / 1000.0
-            lower_b[:, 0] = torch.minimum(
+            surf_cap = torch.minimum(torch.maximum(upper_b[:, 0] * 0.98, lower_b[:, 0]), upper_b[:, 0])
+            lower_b[:, 0] = torch.clamp(
                 torch.maximum(lower_b[:, 0], torch.full_like(lower_b[:, 0], surf_floor)),
-                upper_b[:, 0] * 0.98,
+                min=layer_min[:, 0],
+                max=surf_cap,
             )
 
         orig_dev = self.device
@@ -655,19 +697,12 @@ def _grad_cal_inv_pro_stable(
             optim.zero_grad(set_to_none=True)
             data_loss, _ = model(c_list, t_list)
             d_curr = model.d if self.inv_object == "vsandd" else None
-            reg = _compute_reg_loss(model.beta, d_curr, self.inv_object)
+            reg = _compute_reg_loss(model.beta, d_curr, self.inv_object, smooth_weight=smooth_weight)
             total_loss_vec = data_loss + reg
             total_loss = torch.mean(total_loss_vec)
 
             if not torch.isfinite(total_loss):
                 break
-
-            total_loss.backward()
-            self._sanitize_gradients(model)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.5)
-            optim.step()
-            scheduler.step()
-            self._project_parameters(model, lower_b, upper_b, layer_mindepth, layer_maxdepth)
 
             with torch.no_grad():
                 cur_vs = model.beta.detach()
@@ -678,6 +713,13 @@ def _grad_cal_inv_pro_stable(
                 best_vs_per_model = torch.where(improved_mask.unsqueeze(-1), cur_vs, best_vs_per_model)
                 best_thick_per_model = torch.where(improved_mask.unsqueeze(-1), cur_d, best_thick_per_model)
                 loss_hist[index] = cur_loss
+
+            total_loss.backward()
+            self._sanitize_gradients(model)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.5)
+            optim.step()
+            scheduler.step()
+            self._project_parameters(model, lower_b, upper_b, layer_mindepth, layer_maxdepth)
 
             ran_steps = index + 1
             now = time.perf_counter()
@@ -694,6 +736,19 @@ def _grad_cal_inv_pro_stable(
                 if callback_plotdata1 is not None:
                     callback_plotdata1(self.task_id)
                 last_cb_time = now
+
+        if ran_steps > 0:
+            with torch.no_grad():
+                final_data_loss, _ = model(c_list, t_list)
+                final_d_curr = model.d if self.inv_object == "vsandd" else None
+                final_reg = _compute_reg_loss(model.beta, final_d_curr, self.inv_object, smooth_weight=smooth_weight)
+                final_loss = (final_data_loss + final_reg).detach()
+                final_vs = model.beta.detach()
+                final_d = model.d.detach() if self.inv_object == "vsandd" else d_stab
+                final_imp = torch.isfinite(final_loss) & (final_loss < best_loss_per_model)
+                best_loss_per_model = torch.where(final_imp, final_loss, best_loss_per_model)
+                best_vs_per_model = torch.where(final_imp.unsqueeze(-1), final_vs, best_vs_per_model)
+                best_thick_per_model = torch.where(final_imp.unsqueeze(-1), final_d, best_thick_per_model)
 
         if run_device.type == "cuda":
             torch.cuda.synchronize(run_device)
@@ -722,15 +777,17 @@ def _grad_cal_inv_pro_stable(
     order = np.argsort(np.where(np.isfinite(losses_np), losses_np, np.inf))
     best_rel_idx = 0
     if verify_with_surf96 and self.inv_object == "vs" and order.size > 0:
-        cand_vs = vs_np[order[: min(8, order.size)]]
-        h_km_single = thick_np[order[0]]
+        cand_order = order[: min(16, order.size)]
+        cand_vs = vs_np[cand_order]
+        cand_h = thick_np[cand_order]
         best_rel_idx, _ = _verify_candidates_surf96(
             cand_vs,
-            h_km_single,
+            cand_h,
             self.f_obs_hz,
             self.c_obs_mps,
             initial_method=self.initial_method,
-            top_k=8,
+            top_k=16,
+            smooth_tie_weight=(0.05 if smooth_weight > 0.0 else 0.0),
         )
     best_idx = int(order[best_rel_idx]) if order.size > 0 else 0
 
@@ -811,6 +868,7 @@ def invert_subarrays_ad_batch(
     initial_method = _get_param(inv_para, "inittal_method", "Brocher")
     inv_object = str(_get_param(inv_para, "inv_object", "vs")).strip().lower()
     opt_name = str(_get_param(inv_para, "optimizer", "Adam")).strip()
+    smooth_weight = float(_get_param(inv_para, "smooth_weight", 0.015))
     det_scale = 1.0e5
 
     # Group by identical layer count (nearly always all subarrays fall in 1 group)
@@ -854,15 +912,16 @@ def invert_subarrays_ad_batch(
             vs_mc = np.maximum(mc[:, :, 1] / 1000.0, 0.05)
 
             vs_min_l = np.array([max(float(l["vs"][0]) / 1000.0, 0.02) for l in ld], dtype=np.float64)
-            vs_max_l = np.array([max(float(l["vs"][1]) / 1000.0, vs_min_l[j] + 1e-3) for j, l in enumerate(ld)], dtype=np.float64)
+            vs_max_l = np.array([max(float(l["vs"][1]) / 1000.0, vs_min_l[j]) for j, l in enumerate(ld)], dtype=np.float64)
             d_min_l = np.array([max(float(l["d"][0]), 1.0e-3) for l in ld], dtype=np.float64)
             d_max_l = np.array([max(float(l["d"][1]), d_min_l[j]) for j, l in enumerate(ld)], dtype=np.float64)
 
-            lb_m = np.minimum(np.maximum(vs_min_l[None, :], float(vsrange[0]) * vs_mc), vs_max_l[None, :] - 1e-3)
-            ub_m = np.maximum(np.minimum(vs_max_l[None, :], float(vsrange[1]) * vs_mc), lb_m + 1e-3)
+            lb_m = np.clip(float(vsrange[0]) * vs_mc, vs_min_l[None, :], vs_max_l[None, :])
+            ub_m = np.clip(float(vsrange[1]) * vs_mc, lb_m, vs_max_l[None, :])
             if inv_object == "vs" and n_lay >= 1:
                 surf_floor = 0.85 * float(np.min(c_mps)) / 1000.0
-                lb_m[:, 0] = np.minimum(np.maximum(lb_m[:, 0], surf_floor), ub_m[:, 0] * 0.98)
+                surf_cap = np.minimum(np.maximum(ub_m[:, 0] * 0.98, lb_m[:, 0]), ub_m[:, 0])
+                lb_m[:, 0] = np.clip(np.maximum(lb_m[:, 0], surf_floor), vs_min_l[0], surf_cap)
 
             # Stabilize initial models gently against strong non-physical drops
             if n_lay > 2:
@@ -911,6 +970,7 @@ def invert_subarrays_ad_batch(
         best_loss = torch.full((B,), float("inf"), device=run_device)
         best_vs = beta.detach().clone()
         best_d = d_param.detach().clone()
+        ran_steps = 0
 
         for index in range(iter_max):
             if stop_check is not None and stop_check():
@@ -919,11 +979,21 @@ def invert_subarrays_ad_batch(
             alpha_p, rho_p = compute_vp_rho(beta, initial_method)
             F = _dltar_vector_fast(c_b, t_b, d_param, alpha_p, beta, rho_p, 2, -1, device=run_device, normalize=True)
             dloss = torch.mean(torch.log1p(det_scale * torch.abs(F)), dim=1)
-            reg = _compute_reg_loss(beta, d_param if inv_object == "vsandd" else None, inv_object)
+            reg = _compute_reg_loss(
+                beta, d_param if inv_object == "vsandd" else None, inv_object, smooth_weight=smooth_weight
+            )
             total_vec = dloss + reg
             total = torch.mean(total_vec)
             if not torch.isfinite(total):
                 break
+
+            with torch.no_grad():
+                cur_loss = total_vec.detach()
+                imp = cur_loss < best_loss
+                best_loss = torch.where(imp, cur_loss, best_loss)
+                best_vs = torch.where(imp.unsqueeze(-1), beta.detach(), best_vs)
+                best_d = torch.where(imp.unsqueeze(-1), d_param.detach(), best_d)
+
             total.backward()
             for p_item in params:
                 if p_item.grad is not None:
@@ -933,22 +1003,25 @@ def invert_subarrays_ad_batch(
             scheduler.step()
 
             with torch.no_grad():
-                beta.data = torch.nan_to_num(beta.data, nan=0.0, posinf=0.0, neginf=0.0).clamp_(lb_vs_t, ub_vs_t)
-                if n_lay > 1:
-                    max_drop = 0.16 if inv_object == "vs" else 0.12
-                    rise_cap = 1.35 if inv_object == "vs" else 1.28
-                    for j in range(1, n_lay):
-                        prev = beta.data[:, j - 1]
-                        beta.data[:, j] = torch.maximum(beta.data[:, j], prev * (1.0 - max_drop))
-                        beta.data[:, j] = torch.minimum(beta.data[:, j], torch.minimum(prev * rise_cap, ub_vs_t[:, j]))
+                _project_vs_layers(beta.data, lb_vs_t, ub_vs_t, inv_object)
                 if inv_object == "vsandd":
                     d_param.data = torch.nan_to_num(d_param.data, nan=0.0, posinf=0.0, neginf=0.0).clamp_(lb_d_t, ub_d_t)
 
-                cur_loss = total_vec.detach()
-                imp = cur_loss < best_loss
-                best_loss = torch.where(imp, cur_loss, best_loss)
-                best_vs = torch.where(imp.unsqueeze(-1), beta.detach(), best_vs)
-                best_d = torch.where(imp.unsqueeze(-1), d_param.detach(), best_d)
+            ran_steps = index + 1
+
+        if ran_steps > 0:
+            with torch.no_grad():
+                alpha_p, rho_p = compute_vp_rho(beta, initial_method)
+                F = _dltar_vector_fast(c_b, t_b, d_param, alpha_p, beta, rho_p, 2, -1, device=run_device, normalize=True)
+                dloss = torch.mean(torch.log1p(det_scale * torch.abs(F)), dim=1)
+                reg = _compute_reg_loss(
+                    beta, d_param if inv_object == "vsandd" else None, inv_object, smooth_weight=smooth_weight
+                )
+                final_loss = (dloss + reg).detach()
+                final_imp = torch.isfinite(final_loss) & (final_loss < best_loss)
+                best_loss = torch.where(final_imp, final_loss, best_loss)
+                best_vs = torch.where(final_imp.unsqueeze(-1), beta.detach(), best_vs)
+                best_d = torch.where(final_imp.unsqueeze(-1), d_param.detach(), best_d)
 
         if run_device.type == "cuda":
             torch.cuda.synchronize(run_device)
@@ -964,14 +1037,17 @@ def invert_subarrays_ad_batch(
             order = np.argsort(s_row)
             rel_idx = 0
             if inv_object == "vs" and order.size > 0:
-                cands = vs_mat[local_i, order[: min(8, order.size)]]
+                cand_order = order[: min(16, order.size)]
+                cands = vs_mat[local_i, cand_order]
+                cand_h = d_mat[local_i, cand_order]
                 rel_idx, _ = _verify_candidates_surf96(
                     cands,
-                    d_mat[local_i, order[0]],
+                    cand_h,
                     f_obs_list[local_i],
                     c_obs_list[local_i],
                     initial_method=initial_method,
-                    top_k=8,
+                    top_k=16,
+                    smooth_tie_weight=(0.05 if smooth_weight > 0.0 else 0.0),
                 )
             b_idx = int(order[rel_idx])
             chunk_res[pos] = {
