@@ -55,7 +55,7 @@ class DispersionMethodTests(unittest.TestCase):
         self._run(disp_cal.cal_fk)
 
     def test_phase_shift_accepts_matching_half_window(self):
-        self._run(lambda *args: disp_cal.cal(*args, use_gpu=False), velocity_bins=14)
+        self._run(lambda *args: disp_cal.cal(*args, use_gpu=False), velocity_bins=15)
 
     def test_oversized_lag_window_names_parameter_and_limit(self):
         cc = np.zeros((1, 3, 1000))
@@ -213,6 +213,46 @@ class DispersionMethodTests(unittest.TestCase):
         fi = int(np.argmin(np.abs(freqs - 15.0)))
         peak_v = float(vels[np.argmax(image[0, :, fi])])
         self.assertAlmostEqual(peak_v, 300.0, delta=20.0)
+
+    def test_symmetric_branch_aligns_positive_and_negative_lags_at_zero(self):
+        center = 20
+        source = np.zeros((2, 40), dtype=np.float64)
+        source[:, center + 3] = 1.0
+        source[:, center - 3] = 1.0
+
+        both = disp_cal._select_dispersion_branch(source, center, 10, 'both')
+        noncausal = disp_cal._select_dispersion_branch(source, center, 10, 'noncausal')
+
+        np.testing.assert_allclose(both[:, 3], 1.0)
+        np.testing.assert_allclose(both[:, 2], 0.0)
+        np.testing.assert_allclose(noncausal[:, 3], 1.0)
+        np.testing.assert_allclose(noncausal[:, 2], 0.0)
+
+    def test_phase_shift_grid_and_extent_match_bounds(self):
+        dt, dr, ntime = 0.01, 2.0, 3000
+        cc = np.zeros((1, 10, ntime), dtype=np.float64)
+        center = ntime // 2
+        for trace in range(cc.shape[1]):
+            cc[0, trace, center + trace] = 1.0
+        params = dict(
+            range=[0, 1], step=1, fmin=2.0, fmax=40.0,
+            vmin=150.0, vmax=800.0, dv=5.0,
+            dt=dt, dr=dr, cc_len=ntime * dt, time_range=15.0, Part='causal',
+        )
+        received = []
+        disp_cal.cal(params, cc, lambda *_: None, received.append, lambda *_: None, use_gpu=False)
+        image, extent = received[0]
+        self.assertEqual(image.shape, (1, 131, 571))
+        self.assertEqual(extent, [2.0, 40.0, 150.0, 800.0])
+
+        # Non-divisible velocity grid near zero and fmin=0 must remain strictly positive and exclude DC.
+        edge_out = []
+        edge_params = dict(params, fmin=0.0, fmax=10.0, vmin=1.0, vmax=10.0, dv=5.0)
+        disp_cal.cal(edge_params, cc, lambda *_: None, edge_out.append, lambda *_: None, use_gpu=False)
+        edge_img, edge_ext = edge_out[0]
+        self.assertTrue(np.isfinite(edge_img).all())
+        self.assertGreater(edge_ext[0], 0.0)
+        self.assertEqual(edge_ext[2:], [5.0, 10.0])
 
 
 if __name__ == '__main__':

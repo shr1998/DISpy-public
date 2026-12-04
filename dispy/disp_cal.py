@@ -291,22 +291,28 @@ def cal(params, cc_t, callback_func, callback_plotdata, callback_str1, use_gpu=N
         )
     cc = cc_t[:, 1:, :]
     # files.sort(key=lambda files: files.split('_')[-1])
-    vmax = params['vmax']
-    vmin = params['vmin']
-    dv = params['dv']
-    v = np.arange(vmax, vmin, -dv)
+    vmax = float(params['vmax'])
+    vmin = float(params['vmin'])
+    dv = float(params['dv'])
+    if vmin <= 0 or dv <= 0 or vmax < vmin:
+        raise ValueError("Velocity range and increment (vmin, vmax, dv) must be positive with vmax >= vmin.")
+    v = np.arange(vmax, vmin - 1e-9 * dv, -dv, dtype=np.float64)
+    v = v[v > 0]
+    if v.size == 0:
+        raise ValueError("The velocity range must contain positive values.")
     dr = params['dr']
     E_all = []
-    f = (1 / dt) * np.arange((side_samples + 1) // 2) / side_samples
-    fmin_ind = max(1, int(np.searchsorted(f, fmin)) - 1)
-    fmax_ind = int(np.searchsorted(f, fmax))
-    if fmax_ind <= fmin_ind:
+    f = np.fft.rfftfreq(side_samples, dt)
+    freq_indices = np.flatnonzero((f > 0) & (f >= fmin) & (f <= fmax))
+    if freq_indices.size == 0:
         raise ValueError(
             f"No usable FFT bins for disp.fmin={fmin:g} Hz and disp.fmax={fmax:g} Hz "
             f"at disp.time_range={float(params['time_range']):g} s "
             f"(frequency spacing {1 / (dt * side_samples):g} Hz). "
             "Widen the frequency band or increase time_range within the available lag."
         )
+    fmin_ind = int(freq_indices[0])
+    fmax_ind = int(freq_indices[-1]) + 1
     freq = f[fmin_ind:fmax_ind]
     for i in range(0, end_sta-start_sta):
         source_index = i + start_sta
@@ -328,17 +334,16 @@ def cal(params, cc_t, callback_func, callback_plotdata, callback_str1, use_gpu=N
         #         min(int((len_t + (params['cutpoint'][1][i_sta]) / dt)), seisdata_full.shape[-1]):] = 0
         #         seisdata_full[i_sta,
         #         :max(int((len_t + (params['cutpoint'][0][i_sta]) / dt)), 0)] = 0
-        seisdata_full_t = seisdata_full[:, len_t - side_samples:len_t + side_samples]
-            # causal
         part = str(params.get('Part', 'causal')).strip().lower()
-        t_split = side_samples
         if part == 'causal':
-            seisdata = seisdata_full_t[:, t_split:]
+            seisdata = seisdata_full[:, len_t:len_t + side_samples]
         elif part in ('noncausal', 'acausal'):
-            seisdata = seisdata_full_t[:, :t_split][:, ::-1]
+            neg_start = max(0, len_t - side_samples + 1)
+            seisdata = seisdata_full[:, neg_start:len_t + 1][:, ::-1]
         elif part in ('both', 'symmetric'):
-            pos = seisdata_full_t[:, t_split:]
-            neg = seisdata_full_t[:, :t_split][:, ::-1]
+            pos = seisdata_full[:, len_t:len_t + side_samples]
+            neg_start = max(0, len_t - side_samples + 1)
+            neg = seisdata_full[:, neg_start:len_t + 1][:, ::-1]
             n_min = min(pos.shape[1], neg.shape[1])
             seisdata = 0.5 * (pos[:, :n_min] + neg[:, :n_min])
         else:
@@ -365,7 +370,7 @@ def cal(params, cc_t, callback_func, callback_plotdata, callback_str1, use_gpu=N
         col_max = np.max(np.abs(E), axis=0, keepdims=True)
         col_max = np.where(col_max > np.finfo(float).eps, col_max, 1.0)
         E = np.abs(E) / col_max
-        extent = [freq[0], freq[-1], vmin, vmax]
+        extent = [float(freq[0]), float(freq[-1]), float(v[-1]), float(v[0])]
         # callback_plotdata(E)
         E_all.append(E.real[::-1, :])
         # sor_name = files[i].split('S')[1]
@@ -394,10 +399,12 @@ def _select_dispersion_branch(source, center, side_samples, part):
     if normalized == 'causal':
         branch = source[:, center:center + side_samples]
     elif normalized in ('noncausal', 'acausal'):
-        branch = source[:, center - side_samples:center][:, ::-1]
+        neg_start = max(0, center - side_samples + 1)
+        branch = source[:, neg_start:center + 1][:, ::-1]
     elif normalized in ('both', 'symmetric'):
         pos = source[:, center:center + side_samples]
-        neg = source[:, center - side_samples:center][:, ::-1]
+        neg_start = max(0, center - side_samples + 1)
+        neg = source[:, neg_start:center + 1][:, ::-1]
         n_min = min(pos.shape[1], neg.shape[1])
         branch = 0.5 * (pos[:, :n_min] + neg[:, :n_min])
     else:

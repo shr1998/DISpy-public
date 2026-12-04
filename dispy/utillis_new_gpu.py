@@ -1243,7 +1243,7 @@ def ncf_slced(filename):
 def _compute_resonance_scale_numpy(data_all, start_ch, stop_ch, smooth_win=11,
                                    thresh_mult=3.0, expand_bins=2, eps=1e-12,
                                    ch_chunk=128):
-    """Compute a 1D resonance-suppression scale vector without materializing all channels."""
+    """Compute a 1D time-aligned spike-suppression scale vector along the sample axis before FFT."""
     n_ch = max(0, stop_ch - start_ch)
     if n_ch == 0 or data_all.shape[1] == 0:
         return None
@@ -1402,15 +1402,21 @@ def _whiten_spectra_torch(spectra, params):
     return spectra
 
 
-def _pws_numpy(arr, stack_axis):
+def _pws_numpy(arr, stack_axis, valid_mask=None):
     mask = ~np.isnan(arr)
-    valid = np.maximum(np.sum(mask, axis=stack_axis), 1)
-    clean = np.nan_to_num(arr)
+    if valid_mask is not None:
+        vm = np.asarray(valid_mask, dtype=bool)
+        if vm.ndim == arr.ndim - 1:
+            vm = vm[..., None]
+        mask = mask & vm
+    valid = np.sum(mask, axis=stack_axis)
+    safe_valid = np.maximum(valid, 1)
+    clean = np.where(mask, np.nan_to_num(arr), 0.0)
     analytic = signal.hilbert(clean, axis=-1)
-    phase_stack = np.sum(np.exp(1j * np.angle(analytic)) * mask, axis=stack_axis) / valid
+    phase_stack = np.sum(np.exp(1j * np.angle(analytic)) * mask, axis=stack_axis) / safe_valid
     weight = np.abs(phase_stack) ** 2
     weighted = np.sum(clean * np.expand_dims(weight, stack_axis) * mask, axis=stack_axis)
-    return weighted / valid
+    return np.where(valid > 0, weighted / safe_valid, 0.0)
 
 
 def _corrs_cor_numpy(data_all, params, sou_ind, callback_func,
@@ -1465,6 +1471,7 @@ def _corrs_cor_numpy(data_all, params, sou_ind, callback_func,
             for offset in range(sub_spectra.shape[0]):
                 first = sub_spectra if offset == 0 else sub_spectra[:-offset]
                 second = sub_spectra if offset == 0 else sub_spectra[offset:]
+                pair_mask = (valid != 0) if offset == 0 else ((valid[:-offset] != 0) & (valid[offset:] != 0))
                 corr = np.conj(first) * second
                 corr[..., :half] -= np.mean(corr[..., :half], axis=-1, keepdims=True)
                 corr[..., -half + 1:] = np.flip(
@@ -1475,7 +1482,7 @@ def _corrs_cor_numpy(data_all, params, sou_ind, callback_func,
                 time_corr = np.fft.ifftshift(
                     np.fft.ifft(corr, n=nfft, axis=-1), axes=-1
                 ).real.reshape(-1, nfft)
-                offset_stacks.append(_pws_numpy(time_corr, stack_axis=0))
+                offset_stacks.append(_pws_numpy(time_corr, stack_axis=0, valid_mask=pair_mask.reshape(-1)))
             results.append(np.asarray(offset_stacks))
         else:
             corr = np.conj(spectra[0]) * spectra
@@ -1488,8 +1495,9 @@ def _corrs_cor_numpy(data_all, params, sou_ind, callback_func,
             time_corr = np.fft.ifftshift(
                 np.fft.ifft(corr, n=nfft, axis=-1), axes=-1
             ).real
-            time_corr *= valid[..., None]
-            results.append(_pws_numpy(time_corr, stack_axis=1))
+            pair_mask = (valid != 0)
+            time_corr *= pair_mask[..., None]
+            results.append(_pws_numpy(time_corr, stack_axis=1, valid_mask=pair_mask))
     return results
 
 
@@ -1588,27 +1596,41 @@ def _corrs_cor_torch(data_all, params, sou_ind, callback_func,
                 pairs = len(sub_spectra) - offset
                 corr_sum = torch.zeros_like(stacks[0])
                 phase_sum = torch.zeros(nfft, dtype=sub_spectra.dtype, device=device)
+                valid_count = 0
                 for begin in range(0, pairs, pair_block):
                     stop = min(pairs, begin + pair_block)
                     analytic = _analytic_correlation_torch(
                         sub_spectra[begin:stop], sub_spectra[begin + offset:stop + offset])
-                    # Explicitly zero masked rows after batched IFFT/FFT (cuFFT odd-length noise on zero rows).
+                    # Explicitly mask invalid pairs after batched IFFT/FFT (exclude from linear and phase sums).
                     pair_mask = (
                         (valid[begin:stop] != 0)
                         & (valid[begin + offset:stop + offset] != 0)
                     )
-                    analytic.mul_(pair_mask[..., None])
+                    pm_f = pair_mask[..., None].to(dtype=analytic.real.dtype)
+                    analytic.mul_(pm_f)
                     corr_sum += analytic.real.sum(dim=(0, 1))
-                    phase_sum += _unit_phase_torch(analytic).sum(dim=(0, 1))
-                count = pairs * sub_spectra.shape[1]
-                stacks[offset] = (corr_sum / count) * (phase_sum / count).abs().square()
+                    phase_sum += (_unit_phase_torch(analytic) * pm_f).sum(dim=(0, 1))
+                    valid_count += int(pair_mask.sum().item())
+                if valid_count > 0:
+                    stacks[offset] = (corr_sum / valid_count) * (phase_sum / valid_count).abs().square()
+                else:
+                    stacks[offset].zero_()
         else:
             for begin in range(0, len(spectra), pair_block):
                 stop = min(len(spectra), begin + pair_block)
                 analytic = _analytic_correlation_torch(spectra[0], spectra[begin:stop])
-                analytic.mul_(valid[begin:stop, :, None])
-                coherence = _unit_phase_torch(analytic).mean(dim=1).abs().square()
-                stacks[begin:stop] = analytic.real.mean(dim=1) * coherence
+                pair_mask = (valid[begin:stop] != 0)
+                pm_f = pair_mask[..., None].to(dtype=analytic.real.dtype)
+                analytic.mul_(pm_f)
+                valid_count = pair_mask.sum(dim=1, keepdim=True).to(dtype=analytic.real.dtype)
+                safe_count = valid_count.clamp(min=1)
+                corr_mean = analytic.real.sum(dim=1) / safe_count
+                phase_mean = (_unit_phase_torch(analytic) * pm_f).sum(dim=1) / safe_count
+                stacks[begin:stop] = torch.where(
+                    valid_count > 0,
+                    corr_mean * phase_mean.abs().square(),
+                    torch.zeros_like(corr_mean),
+                )
         results.append(stacks.cpu().numpy())
     return results
 

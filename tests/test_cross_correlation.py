@@ -141,3 +141,53 @@ class CorrelationBackendTests(unittest.TestCase):
                 self.assertIn(key, payload)
             self.assertGreater(payload["cpu_e2e_s"], 0.0)
             self.assertGreater(payload["n_pairs"], 0)
+
+    def test_pws_excludes_invalid_windows_identically_to_dropping_them(self):
+        devices = [torch.device('cpu')]
+        if torch.cuda.is_available():
+            devices.append(torch.device('cuda'))
+
+        rng = np.random.default_rng(77)
+        for samples in (64, 65):
+            # Build 4 channels with 1 valid window and 2 invalid windows (duplicate + unflagged noise
+            # whose sample energy matches the valid window so pre-FFT time scaling stays None).
+            valid_win = rng.standard_normal((4, 1, samples))
+            bad_dup = valid_win.copy()
+            bad_noise = -valid_win
+            full_data = np.concatenate((valid_win, bad_dup, bad_noise), axis=1)
+
+            valid_only_ind = np.ones((4, 1))
+            full_ind = np.array([
+                [1, 0, 0],
+                [1, 0, 0],
+                [1, 0, 0],
+                [1, 0, 0],
+            ], dtype=np.float64)
+
+            for substack in (False, True):
+                params = dict(b_ch=0, e_ch=4, step=1, c_range=2, delta=0.01,
+                              freqmin=2.0, freqmax=40.0, freq_norm='rma',
+                              smooth_N=3, substack=substack)
+                # Verify both backends exclude invalid windows instead of diluting the mean/phase stack.
+                expected_np = cc._corrs_cor_numpy(valid_win, params, valid_only_ind, lambda _: None, 0, 100)
+                actual_np = cc._corrs_cor_numpy(full_data, params, full_ind, lambda _: None, 0, 100)
+                np.testing.assert_allclose(actual_np, expected_np, rtol=1e-10, atol=1e-12)
+
+                for device in devices:
+                    with self.subTest(samples=samples, substack=substack, device=str(device)):
+                        expected_dev = cc.corrs_cor(valid_win, params, valid_only_ind, lambda _: None, device=device)
+                        actual_dev = cc.corrs_cor(full_data, params, full_ind, lambda _: None, device=device)
+                        np.testing.assert_allclose(actual_dev, expected_dev, rtol=1e-10, atol=1e-12)
+                        np.testing.assert_allclose(actual_dev, expected_np, rtol=1e-10, atol=1e-12)
+
+            # All-invalid windows must return finite zeros (no division-by-zero NaNs).
+            all_zero_ind = np.zeros_like(full_ind)
+            for substack in (False, True):
+                params = dict(b_ch=0, e_ch=4, step=1, c_range=2, delta=0.01,
+                              freqmin=2.0, freqmax=40.0, freq_norm='rma',
+                              smooth_N=3, substack=substack)
+                out_np = cc._corrs_cor_numpy(full_data, params, all_zero_ind, lambda _: None, 0, 100)
+                self.assertTrue(np.all(np.asarray(out_np) == 0.0))
+                for device in devices:
+                    out_dev = cc.corrs_cor(full_data, params, all_zero_ind, lambda _: None, device=device)
+                    self.assertTrue(np.all(np.asarray(out_dev) == 0.0))
