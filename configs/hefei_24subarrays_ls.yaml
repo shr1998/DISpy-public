@@ -1,7 +1,7 @@
 # Hefei 24-subarray 2D LS inversion preset (matching Figure 9 protocol).
 # Works directly with:
 #   - Bundled picks: ./data/demo/hefei_24subarrays_picks.pkl
-#   - Precomputed 28-subarray NCF (GitHub Release v1.0.0 / Mendeley): ./data/DISpy_NCF_28x121x3000.h5
+#   - Precomputed 28-subarray NCF (Mendeley Data v2): ./data/DISpy_NCF_28x121x3000.h5
 cc:
   datatype: H5
   data_path: ./data/DISpy_DAS_20220325_0000_0015.h5

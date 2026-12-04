@@ -13,7 +13,7 @@ sys.path.insert(0, str(ROOT))
 SHA256 = "cc5a82216b0c2f50a538dd333cee0e44e357a4a02e198767ff54313304a82e6d"
 DATASET = "Acquisition/Raw[0]/RawData"
 RECORD = "DISpy_DAS_20220325_0000_0015.h5"
-DOI = "10.17632/6stx9wytt9.1"
+DOI = "10.17632/6stx9wytt9.2"
 CONFIG = ROOT / "example.yaml"
 
 
@@ -53,7 +53,7 @@ def main():
         with args.data_file.open("rb") as stream:
             for block in iter(lambda: stream.read(1024 * 1024), b""):
                 digest.update(block)
-        require(digest.hexdigest() == SHA256, f"SHA-256 mismatch. Use the Mendeley v1 file {RECORD}.")
+        require(digest.hexdigest() == SHA256, f"SHA-256 mismatch. Use the Mendeley v2 file {RECORD}.")
 
         import h5py
         import numpy as np

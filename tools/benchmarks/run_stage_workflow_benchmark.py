@@ -8,8 +8,8 @@ vectorized GPU-accelerated workflow across five stages:
   4. CCF/PWS (multi-worker CPU vs. chunk-bounded PyTorch CUDA)
   5. Phase-shift dispersion imaging (`dispy.disp_cal.cal` CPU vs. CuPy CUDA)
 
-Supports the public Mendeley Data v1 Hefei HDF5 file
-(`data/DISpy_DAS_20220325_0000_0015.h5`, DOI: 10.17632/6stx9wytt9.1) or
+Supports the public Mendeley Data v2 Hefei HDF5 file
+(`data/DISpy_DAS_20220325_0000_0015.h5`, DOI: 10.17632/6stx9wytt9.2) or
 `--synthetic` mode for zero-download smoke verification on Windows and Linux.
 """
 from __future__ import annotations
@@ -51,7 +51,7 @@ def parse_args() -> argparse.Namespace:
         "--data-file",
         type=Path,
         default=ROOT / "data" / "DISpy_DAS_20220325_0000_0015.h5",
-        help="Input HDF5 DAS file (default: Mendeley v1 Hefei 15-min block).",
+        help="Input HDF5 DAS file (default: Mendeley v2 Hefei 15-min block).",
     )
     parser.add_argument(
         "--synthetic",

@@ -2,7 +2,7 @@
 
 DISpy is a PyQt5 desktop application for ambient-noise cross-correlation, surface-wave dispersion imaging, automatic dispersion picking, and shear-wave velocity inversion. The software is designed for DAS / dense-array surface-wave processing workflows and supports GPU acceleration for several computation steps.
 
-Reference data: [Mendeley Data](https://doi.org/10.17632/6stx9wytt9.1).
+Reference data: [Mendeley Data](https://doi.org/10.17632/6stx9wytt9.2).
 
 ## Quick Start on a New Windows PC
 
@@ -175,7 +175,7 @@ If you connect over SSH and need the GUI window, use X11 forwarding (`ssh -X`) o
 
 ### 3. Reproducible Hefei Workflows (3 Tracks)
 
-Reference dataset (`DISpy_NCF_28x121x3000.h5`, raw 15-min HDF5 blocks, `unet1.pth`): [Mendeley Data (`doi:10.17632/6stx9wytt9.1`)](https://doi.org/10.17632/6stx9wytt9.1)  
+Reference dataset (`DISpy_NCF_28x121x3000.h5`, raw 15-min HDF5 blocks, `unet1.pth`): [Mendeley Data (`doi:10.17632/6stx9wytt9.2`)](https://doi.org/10.17632/6stx9wytt9.2)  
 Release weight (`unet1.pth`, ~151 MB): [GitHub Release `v1.0.0`](https://github.com/shr1998/DISpy-public/releases/tag/v1.0.0)
 
 #### Track 1 — Zero-Download 2D Inversion Demo (~25 s, bundled in repo)
@@ -189,7 +189,7 @@ python tools/manual_tests/run_hefei_2d_inversion_demo.py
 Or in the GUI (`python main.py`): select `configs/hefei_24subarrays_ls.yaml` (or `_ad.yaml`) → click **Paraload** → **disp_load** (choose `data/demo/hefei_24subarrays_picks.pkl` on the first prompt, click **Cancel** on the dispersion-image prompt) → **inv** → **run inversion**.
 
 #### Track 2 — Precomputed 28-Subarray NCF → Dispersion → U-Net Picking → 2D Inversion (~220 MB download)
-1. Download `unet1.pth` (~151 MB, into `models/`) from [GitHub Release `v1.0.0`](https://github.com/shr1998/DISpy-public/releases/tag/v1.0.0) or [Mendeley Data](https://doi.org/10.17632/6stx9wytt9.1), and download `DISpy_NCF_28x121x3000.h5` (~78 MB, into `data/`) from [Mendeley Data](https://doi.org/10.17632/6stx9wytt9.1).
+1. Download `unet1.pth` (~151 MB, into `models/`) from [GitHub Release `v1.0.0`](https://github.com/shr1998/DISpy-public/releases/tag/v1.0.0) or [Mendeley Data](https://doi.org/10.17632/6stx9wytt9.2), and download `DISpy_NCF_28x121x3000.h5` (~78 MB, into `data/`) from [Mendeley Data](https://doi.org/10.17632/6stx9wytt9.2).
 2. Launch `python main.py`, load `configs/hefei_24subarrays_ls.yaml` (**Paraload**), then **cc_load** → `data/DISpy_NCF_28x121x3000.h5` (parameters auto-load from HDF5 metadata) → **Run DISP** (channels `400..670`) → **pick_ML** → **Model Load** (`models/unet1.pth`) → **PICK** → **inv** → **run inversion**.
 
 #### Track 3 — Raw HDF5 Cross-Correlation → Dispersion (84 MB single block or 8 GB full day)
@@ -214,7 +214,7 @@ python tools/benchmarks/run_stage_workflow_benchmark.py --synthetic --channels 6
 python tools/benchmarks/run_channel_scalability_benchmark.py --synthetic --channels 64 128 256 --duration-s 180
 ```
 
-See [`tools/benchmarks/README.md`](tools/benchmarks/README.md) for running both benchmarks on the public Mendeley Data v1 Hefei HDF5 file.
+See [`tools/benchmarks/README.md`](tools/benchmarks/README.md) for running both benchmarks on the public Mendeley Data v2 Hefei HDF5 file.
 
 ### Windows Path Troubleshooting
 

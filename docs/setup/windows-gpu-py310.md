@@ -205,7 +205,7 @@ physical unit. The labels do not convert values.
 
 After installing DISpy, download
 [`DISpy_DAS_20220325_0000_0015.h5`](https://data.mendeley.com/public-files/datasets/6stx9wytt9/files/4a3e1d91-4ffc-4262-bf8e-7273b735eb5a/file_downloaded)
-from [Mendeley Data v1](https://data.mendeley.com/datasets/6stx9wytt9/1)
+from [Mendeley Data v2](https://data.mendeley.com/datasets/6stx9wytt9/2)
 and place it in `data/` at the repository root. Only this file (84 MB) is
 needed; do not download the full day for this check.
 
