@@ -79,63 +79,6 @@ def make_thickness(
     return thickness
 
 
-def make_forced_model(max_depth=80.0, num_layers=8):
-    """
-    强制生成一个适合你那张图的搜索模型（忽略data）
-    Vs范围参考红线：浅层~200-300 → 中间逐步跳到~1200-1300
-    """
-    # 厚度均匀分配
-    thickness = np.full(num_layers, max_depth / num_layers, dtype=float)  # m
-    H = thickness / 1000.0  # km
-
-    # ─────────────── 核心：手动设定参考Vs（中值） ───────────────
-    # 尽量贴近红线的主要台阶
-    ref_vs = np.array([
-        240, 240, 240, 240, 240,          # 0~20m 很低速
-        420, 420, 550, 550,               # ~20~40m 过渡
-        720, 720, 950, 950, 950,          # ~40~60m 中高速
-        1180, 1180, 1250, 1300, 1320      # ~60~80m+ 接近基底
-    ])
-
-    # 保证长度匹配
-    if len(ref_vs) != num_layers:
-        ref_vs = np.interp(
-            np.linspace(0, num_layers-1, num_layers),
-            np.linspace(0, len(ref_vs)-1, len(ref_vs)),
-            ref_vs
-        )
-
-    # ─────────────── 生成搜索范围 ───────────────
-    # 浅层低速强制（波导特征）
-    n_low = max(4, int(0.25 * num_layers))       # 前25% 或至少4层很低
-    Vs_min = ref_vs * 0.70
-    Vs_max = ref_vs * 1.55
-
-    # 强制浅层特别低
-    Vs_min[:n_low] = np.minimum(Vs_min[:n_low], 180)
-    Vs_max[:n_low] = np.minimum(Vs_max[:n_low], 380)
-
-    # 低速层下面明显跳升（至少到1.3~1.6倍）
-    jump_idx = n_low
-    Vs_min[jump_idx] = max(Vs_min[jump_idx], 380)
-    Vs_max[jump_idx] = max(Vs_max[jump_idx], 680)
-
-    # 深部强制非递减（单调递增搜索空间）
-    for i in range(jump_idx + 1, num_layers):
-        Vs_min[i] = max(Vs_min[i], Vs_min[i-1])
-        Vs_max[i] = max(Vs_max[i], max(Vs_max[i-1], Vs_min[i] + 40))
-
-    # 最小下限保护 & 范围不要太离谱
-    Vs_min = np.maximum(Vs_min, 40)
-    Vs_max = np.maximum(Vs_max, Vs_min + 120)
-
-    # 堆叠成 Dinver/ Neighborhood 常用格式
-    # [Vs_min, Vs_max, thickness(m→km), thickness(m→km)]
-    model = np.vstack([Vs_min, Vs_max, H, H]).T.astype(float)
-
-    return model, thickness
-
-
 def make_models(
     data,
     max_depth,
