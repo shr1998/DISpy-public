@@ -4028,7 +4028,7 @@ class run_inv(QThread):
             base_lb, base_ub = base_ub, base_lb
 
         depth_axis = np.linspace(0.0, 1.0, len(initial_model))
-        lower_profile = np.clip(base_lb - 0.05 * depth_axis, 0.75, None)
+        lower_profile = np.clip(base_lb - 0.05 * depth_axis, 0.25, 0.98)
         upper_profile = np.maximum(base_ub + 0.25 * depth_axis, lower_profile + 0.15)
 
         if len(initial_model) >= 2:
@@ -4038,12 +4038,7 @@ class run_inv(QThread):
 
         low_bound = initial_model * lower_profile
         up_bound = initial_model * upper_profile
-        deep_lower_floor = np.interp(
-            depth_axis,
-            [0.0, 0.35, 0.65, 1.0],
-            [0.10, 0.22, 0.34, 0.45],
-        )
-        low_bound = np.maximum(low_bound, deep_lower_floor)
+        low_bound = np.maximum(low_bound, 0.05)
         up_bound = np.maximum(up_bound, low_bound + 0.02)
         low_bound = np.minimum(low_bound, up_bound - 1e-4)
         return numpy2list(low_bound), numpy2list(up_bound)

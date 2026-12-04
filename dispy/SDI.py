@@ -393,9 +393,10 @@ class grad_cal():
         # =========================
         # 4. 反演边界条件
         # =========================
-        lower_b, upper_b, layer_mindepth, layer_maxdepth = self._layer_bounds(layer_definitions, model_num)
-        lower_b = torch.maximum(lower_b, (self.vsrange[0] * beta).to(self.device))
-        upper_b = torch.maximum(upper_b, (self.vsrange[1] * beta).to(self.device))
+        layer_min, layer_max, layer_mindepth, layer_maxdepth = self._layer_bounds(layer_definitions, model_num)
+        layer_max = torch.maximum(layer_max, layer_min + 1e-3)
+        lower_b = torch.minimum(torch.maximum(layer_min, (self.vsrange[0] * beta).to(self.device)), layer_max - 1e-3)
+        upper_b = torch.maximum(torch.minimum(layer_max, (self.vsrange[1] * beta).to(self.device)), lower_b + 1e-3)
         layer_mindepth = torch.maximum(layer_mindepth, torch.ones_like(layer_mindepth) * 1e-3)
 
         # =========================
@@ -592,14 +593,14 @@ def _grad_cal_inv_pro_stable(
         c_list = self.c_list.to(run_device).unsqueeze(0).repeat(model_num, 1)
         t_list = self.t_list.to(run_device).unsqueeze(0).repeat(model_num, 1)
 
-        lower_b, upper_b, layer_mindepth, layer_maxdepth = self._layer_bounds(layer_definitions, model_num)
-        lower_b = lower_b.to(run_device)
-        upper_b = upper_b.to(run_device)
+        layer_min, layer_max, layer_mindepth, layer_maxdepth = self._layer_bounds(layer_definitions, model_num)
+        layer_min = layer_min.to(run_device)
+        layer_max = torch.maximum(layer_max.to(run_device), layer_min + 1e-3)
         layer_mindepth = torch.maximum(layer_mindepth.to(run_device), torch.ones_like(d_dev) * 1.0e-3)
         layer_maxdepth = layer_maxdepth.to(run_device)
 
-        lower_b = torch.maximum(lower_b, float(self.vsrange[0]) * beta_dev)
-        upper_b = torch.maximum(upper_b, float(self.vsrange[1]) * beta_dev)
+        lower_b = torch.minimum(torch.maximum(layer_min, float(self.vsrange[0]) * beta_dev), layer_max - 1e-3)
+        upper_b = torch.maximum(torch.minimum(layer_max, float(self.vsrange[1]) * beta_dev), lower_b + 1e-3)
 
         # Prevent shallow surface layer from slipping into higher-mode roots
         if self.inv_object == "vs" and lower_b.shape[1] >= 1:
@@ -857,8 +858,8 @@ def invert_subarrays_ad_batch(
             d_min_l = np.array([max(float(l["d"][0]), 1.0e-3) for l in ld], dtype=np.float64)
             d_max_l = np.array([max(float(l["d"][1]), d_min_l[j]) for j, l in enumerate(ld)], dtype=np.float64)
 
-            lb_m = np.maximum(vs_min_l[None, :], float(vsrange[0]) * vs_mc)
-            ub_m = np.maximum(vs_max_l[None, :], float(vsrange[1]) * vs_mc)
+            lb_m = np.minimum(np.maximum(vs_min_l[None, :], float(vsrange[0]) * vs_mc), vs_max_l[None, :] - 1e-3)
+            ub_m = np.maximum(np.minimum(vs_max_l[None, :], float(vsrange[1]) * vs_mc), lb_m + 1e-3)
             if inv_object == "vs" and n_lay >= 1:
                 surf_floor = 0.85 * float(np.min(c_mps)) / 1000.0
                 lb_m[:, 0] = np.minimum(np.maximum(lb_m[:, 0], surf_floor), ub_m[:, 0] * 0.98)
