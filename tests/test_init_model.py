@@ -10,6 +10,7 @@ from PyQt5.QtWidgets import QApplication
 
 from dispy import SDI
 from dispy import init_model
+from dispy import ls_inv
 from dispy.gsurf96 import surf96
 from dispy.init_model import make_models
 from dispy.main import run_inv
@@ -158,6 +159,124 @@ class InitModelBoundsTests(unittest.TestCase):
         vs_s = np.asarray(inv.inv_model["vs"], dtype=float)
         self.assertTrue(np.all(vs_s >= lb_kms[None, :] - 1e-5))
         self.assertTrue(np.all(vs_s <= ub_kms[None, :] + 1e-5))
+
+    def test_ls_inv_smooth_weight_regularization_and_zero_disable(self):
+        d_mod = np.array([0.005, 0.005, 0.006, 0.008], dtype=float)
+        # Strictly increasing (no mono_weight penalty) with nonzero second-difference curvature
+        vs_curved = np.array([0.20, 0.34, 0.36, 0.56], dtype=float)
+        vp_mod = vs_curved * 1.73
+        rho_mod = 0.54 * vp_mod + 0.25
+        periods = 1.0 / np.linspace(5.0, 22.0, 10)
+        c_obs = surf96(periods, d_mod, vp_mod, vs_curved, rho_mod, mode=0, itype=0, ifunc=2)
+
+        period_dict = {0: periods}
+        obs_dict = {0: c_obs}
+        rec_cb = ls_inv.ResidualCallback()
+
+        r_zero = ls_inv.misfit_multimode(
+            vs_curved, d_mod, period_dict, obs_dict, lambda _m, _t: None, 0, rec_cb, smooth_weight=0.0
+        )
+        r_smooth = ls_inv.misfit_multimode(
+            vs_curved, d_mod, period_dict, obs_dict, lambda _m, _t: None, 0, rec_cb, smooth_weight=0.04
+        )
+        self.assertEqual(len(r_smooth), len(r_zero) + (len(vs_curved) - 2))
+        self.assertGreater(float(np.linalg.norm(r_smooth)), float(np.linalg.norm(r_zero)))
+
+    def test_sdi_compute_reg_loss_smooth_weight_and_zero_disable(self):
+        # Strictly increasing profile with noticeable kink/curvature and zero monotonic violation
+        beta_curved = torch.tensor([[0.20, 0.34, 0.36, 0.56]], dtype=torch.float32)
+        reg_zero = SDI._compute_reg_loss(beta_curved, inv_object="vs", smooth_weight=0.0)
+        reg_smooth = SDI._compute_reg_loss(beta_curved, inv_object="vs", smooth_weight=0.015)
+        self.assertAlmostEqual(float(reg_zero.item()), 0.0, places=7)
+        self.assertGreater(float(reg_smooth.item()), 0.005)
+
+    def test_sdi_preserves_fixed_and_narrow_surface_bounds(self):
+        para = SimpleNamespace(
+            model_num=6,
+            iter_max=8,
+            lr=0.015,
+            step_size=10,
+            gamma=0.82,
+            vsrange=[0.65, 1.55],
+            inittal_method="NearSurface",
+            inv_object="vs",
+            optimizer="Adam",
+        )
+        # Fixed layer [200, 200], narrow surface [200, 201] with high c_obs so surf_floor > 201
+        f_obs = np.linspace(4.0, 14.0, 6)
+        c_obs = np.linspace(380.0, 260.0, 6)
+        target = np.vstack([c_obs, f_obs])
+
+        for surf_bounds, tol_lo, tol_hi in [
+            ((200.0, 200.0), 0.200, 0.200),
+            ((200.0, 201.0), 0.200, 0.201),
+        ]:
+            layer_defs = [
+                {"d": (0.01, 0.01), "vs": surf_bounds, "density": (1.8, 1.8)},
+                {"d": (0.01, 0.01), "vs": (260.0, 270.0), "density": (1.9, 1.9)},
+                {"d": (0.01, 0.01), "vs": (340.0, 360.0), "density": (2.0, 2.0)},
+            ]
+            out_batch = SDI.invert_subarrays_ad_batch(
+                para,
+                [target],
+                [layer_defs],
+                task_ids=[0],
+                device=torch.device("cpu"),
+                n_freq=6,
+            )
+            vs_b = float(out_batch[0]["vs"][0])
+            self.assertGreaterEqual(vs_b, tol_lo - 1e-6)
+            self.assertLessEqual(vs_b, tol_hi + 1e-6)
+
+            inv = SDI.grad_cal(para, target, device=torch.device("cpu"))
+            inv.inv_pro(layer_defs, lambda *a: None, lambda *a: None, lambda *a: None, 0)
+            vs_s = np.asarray(inv.inv_model["vs"], dtype=float)[:, 0]
+            self.assertTrue(np.all(vs_s >= tol_lo - 1e-6))
+            self.assertTrue(np.all(vs_s <= tol_hi + 1e-6))
+
+    def test_sdi_project_vs_layers_preserves_lower_bound_when_rise_cap_is_smaller(self):
+        beta = torch.tensor([[0.20, 0.15]], dtype=torch.float32)
+        lb = torch.tensor([[0.18, 0.40]], dtype=torch.float32)
+        ub = torch.tensor([[0.25, 0.50]], dtype=torch.float32)
+        SDI._project_vs_layers(beta, lb, ub, "vs")
+        self.assertGreaterEqual(float(beta[0, 1].item()), 0.40 - 1e-6)
+        self.assertLessEqual(float(beta[0, 1].item()), 0.50 + 1e-6)
+
+    def test_sdi_extract_cf_arrays_handles_nx2_columns(self):
+        arr_nx2 = np.array([[250.0, 3.0], [300.0, 4.0], [350.0, 5.0]], dtype=float)
+        c_out, f_out = SDI._extract_cf_arrays(arr_nx2)
+        np.testing.assert_allclose(c_out, [250.0, 300.0, 350.0])
+        np.testing.assert_allclose(f_out, [3.0, 4.0, 5.0])
+
+        c_list, f_list = SDI._extract_cf_arrays([[250.0, 3.0], [300.0, 4.0], [350.0, 5.0]])
+        np.testing.assert_allclose(c_list, [250.0, 300.0, 350.0])
+        np.testing.assert_allclose(f_list, [3.0, 4.0, 5.0])
+
+    def test_sdi_verify_candidates_uses_per_candidate_thickness(self):
+        f_obs = np.linspace(5.0, 15.0, 6)
+        periods = np.sort(1.0 / f_obs)
+        vs_km = np.array([0.24, 0.48], dtype=float)
+        vp_km = 1.73 * vs_km
+        rho = 0.54 * vp_km + 0.25
+        h_true = np.array([0.008, 0.0], dtype=float)
+        h_wrong = np.array([0.022, 0.0], dtype=float)
+        c_obs_mps = surf96(periods, h_true, vp_km, vs_km, rho, mode=0, itype=0)
+        # Reorder to f_obs ascending
+        c_obs_mps = np.asarray(c_obs_mps, dtype=float)[::-1] * 1000.0
+
+        cands = np.vstack([vs_km, vs_km])
+        h_2d = np.vstack([h_wrong, h_true])
+        best_idx, best_rmse = SDI._verify_candidates_surf96(
+            cands,
+            h_2d,
+            f_obs,
+            c_obs_mps,
+            initial_method="NearSurface",
+            top_k=2,
+            smooth_tie_weight=0.0,
+        )
+        self.assertEqual(best_idx, 1)
+        self.assertLess(best_rmse, 1e-6)
 
 
 if __name__ == "__main__":

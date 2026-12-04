@@ -103,6 +103,7 @@ def invert_surf96_adaptive_mc(
     d_up_bound=None,
     stop_flag=None,
     mono_weight=0.12,
+    smooth_weight=0.04,
 ):
     if str(inv_object).lower() == "vsandd":
         return invert_surf96_vsandd_mc(
@@ -124,6 +125,7 @@ def invert_surf96_adaptive_mc(
             inv_object=inv_object,
             stop_flag=stop_flag,
             mono_weight=(0.15 if float(mono_weight) == 0.12 else float(mono_weight)),
+            smooth_weight=float(smooth_weight),
         )
 
     rng = np.random.default_rng()
@@ -174,7 +176,7 @@ def invert_surf96_adaptive_mc(
                     misfit_multimode,
                     x0=x0,
                     args=(nd, period_dict_t, obs_dict_t,
-                          callback_plotdata, ti, res_cb, 0.1, 1e-8, float(mono_weight)),
+                          callback_plotdata, ti, res_cb, 0.1, 1e-8, float(mono_weight), float(smooth_weight)),
                     bounds=(low_arr, up_arr),
                     method="dogbox",
                     diff_step=1e-2,
@@ -239,7 +241,7 @@ def invert_surf96_adaptive_mc(
                             misfit_multimode,
                             x0=x0,
                             args=(nd, period_dict, obs_dict,
-                                  callback_plotdata, ti, res_cb, 0.1, 1e-8, float(mono_weight)),
+                                  callback_plotdata, ti, res_cb, 0.1, 1e-8, float(mono_weight), float(smooth_weight)),
                             bounds=(low_arr, up_arr),
                             method="trf",
                             tr_solver='lsmr',
@@ -312,7 +314,7 @@ def invert_surf96_adaptive_mc(
                     res = least_squares(
                         misfit_multimode,
                         x0=x0,
-                        args=(nd, period_stage, obs_stage, callback_plotdata, ti, res_cb, 0.1, 1e-8, float(mono_weight)),
+                        args=(nd, period_stage, obs_stage, callback_plotdata, ti, res_cb, 0.1, 1e-8, float(mono_weight), float(smooth_weight)),
                         bounds=(low_arr, up_arr),
                         method="trf",
                         tr_solver="lsmr",
@@ -382,6 +384,7 @@ def _misfit_multimode_vsandd(
     rec_cb,
     eps=1e-8,
     mono_weight=0.15,
+    smooth_weight=0.04,
 ):
     vs_model = np.asarray(model_params[:n_vs], dtype=float)
     thickness_model = np.asarray(model_params[n_vs:], dtype=float)
@@ -415,6 +418,11 @@ def _misfit_multimode_vsandd(
         mono_viol = np.maximum(0.0, -(dvs + 8e-3))
         if mono_viol.size > 0:
             residuals.append(float(mono_weight) * (mono_viol / 0.02))
+
+    # Vs Tikhonov second-difference smoothness
+    if vs_model.size >= 3 and float(smooth_weight) > 0.0:
+        dd = np.diff(vs_model, n=2)
+        residuals.append(float(smooth_weight) * (dd / 0.05))
 
     # Thickness smoothness/stability (soft)
     if thickness_model.size >= 2:
@@ -451,6 +459,7 @@ def invert_surf96_vsandd_mc(
     inv_object="vsandd",
     stop_flag=None,
     mono_weight=0.15,
+    smooth_weight=0.04,
 ):
     rng = np.random.default_rng()
     res_cb = ResidualCallback()
@@ -507,7 +516,7 @@ def invert_surf96_vsandd_mc(
                 res = least_squares(
                     _misfit_multimode_vsandd,
                     x0=x0,
-                    args=(n_vs, period_dict, obs_dict, res_cb, 1e-8, float(mono_weight)),
+                    args=(n_vs, period_dict, obs_dict, res_cb, 1e-8, float(mono_weight), float(smooth_weight)),
                     bounds=(lb, ub),
                     method="trf",
                     tr_solver="lsmr",
@@ -748,6 +757,7 @@ def misfit_multimode(
     delta=0.1,
     eps=1e-8,
     mono_weight=0.12,
+    smooth_weight=0.04,
 ):
     """
     澶氶樁棰戞暎 residual锛堝伐绋嬪瀷锛岄€傜敤浜?MC / adaptive MC锛?
@@ -814,12 +824,9 @@ def misfit_multimode(
         if mono_viol.size > 0:
             reg_terms.append(float(mono_weight) * (mono_viol / 0.02))
 
-    if vs.size >= 3:
+    if vs.size >= 3 and float(smooth_weight) > 0.0:
         dd = np.diff(vs, n=2)
-        curv_tol = 7.0e-2  # allow sharper jumps, suppress only strong oscillations
-        curv_viol = np.maximum(0.0, np.abs(dd) - curv_tol)
-        if curv_viol.size > 0:
-            reg_terms.append(0.025 * (curv_viol / 0.03))
+        reg_terms.append(float(smooth_weight) * (dd / 0.05))
 
     if reg_terms:
         reg_res = np.hstack(reg_terms)
