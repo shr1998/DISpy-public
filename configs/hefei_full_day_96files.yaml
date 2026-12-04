@@ -1,4 +1,4 @@
-# Hefei full-day field reproduction: 25 March 2022, 00:00-24:00 UTC (96 x 15-min files, Mendeley Data v1).
+# Hefei full-day field reproduction: 25 March 2022, 00:00-24:00 UTC (96 x 15-min files, Mendeley Data v2).
 # Place the 96 downloaded DISpy_DAS_20220325_*.h5 files inside ./data/full_day_15min/.
 cc:
   datatype: H5

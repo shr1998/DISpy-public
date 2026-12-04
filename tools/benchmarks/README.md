@@ -4,7 +4,7 @@ This directory and sibling `configs/` / `tools/manual_tests/` scripts allow inde
 
 ## 1. Field-Data Demonstration (Hefei Urban DAS)
 
-Download the first public 15-minute Hefei DAS block (`DISpy_DAS_20220325_0000_0015.h5`) from Mendeley Data (version 1, DOI: `10.17632/6stx9wytt9.1`), then run:
+Download the first public 15-minute Hefei DAS block (`DISpy_DAS_20220325_0000_0015.h5`) from Mendeley Data (version 2, DOI: `10.17632/6stx9wytt9.2`), then run:
 
 ```bash
 python tools/manual_tests/run_hefei_public_15min.py --data-file /path/to/DISpy_DAS_20220325_0000_0015.h5
@@ -45,7 +45,7 @@ Compares the conventional SAC/CPU workflow against DISpy's direct HDF5 / vectori
 # Quick zero-download smoke verification (synthetic 64-channel DAS data):
 python tools/benchmarks/run_stage_workflow_benchmark.py --synthetic --channels 64 --duration-s 90 --max-offset 20 --shots 4
 
-# Using the public Hefei 15-min block (Mendeley Data doi:10.17632/6stx9wytt9.1):
+# Using the public Hefei 15-min block (Mendeley Data doi:10.17632/6stx9wytt9.2):
 python tools/benchmarks/run_stage_workflow_benchmark.py --data-file data/DISpy_DAS_20220325_0000_0015.h5
 ```
 
