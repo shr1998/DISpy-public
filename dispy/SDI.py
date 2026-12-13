@@ -219,12 +219,12 @@ def _get_param(para, key, default):
     return getattr(para, key, default)
 
 
-def _compute_reg_loss(beta, d=None, inv_object="vs", smooth_weight=0.015):
+def _compute_reg_loss(beta, d=None, inv_object="vs", smooth_weight=0.015, mono_weight=0.02):
     """Soft-monotonicity and Tikhonov second-difference curvature regularization."""
-    if beta.shape[1] >= 2:
+    if beta.shape[1] >= 2 and float(mono_weight) > 0.0:
         dvs = beta[:, 1:] - beta[:, :-1]
         mono_viol = torch.relu(-dvs - 0.008)
-        reg = 0.02 * torch.mean((mono_viol / 0.02) ** 2, dim=1)
+        reg = float(mono_weight) * torch.mean((mono_viol / 0.02) ** 2, dim=1)
     else:
         reg = torch.zeros(beta.shape[0], dtype=beta.dtype, device=beta.device)
     if beta.shape[1] >= 3 and float(smooth_weight) > 0.0:
@@ -609,6 +609,7 @@ def _grad_cal_inv_pro_stable(
     iter_max = max(1, int(_get_param(self.inv_para, "iter_max", 100)))
     self.inv_object = str(_get_param(self.inv_para, "inv_object", "vs")).strip().lower()
     smooth_weight = float(_get_param(self.inv_para, "smooth_weight", 0.015))
+    mono_weight = float(_get_param(self.inv_para, "mono_weight", 0.02))
 
     models = monte_carlo_sampling(
         layer_params=layer_definitions,
@@ -697,7 +698,7 @@ def _grad_cal_inv_pro_stable(
             optim.zero_grad(set_to_none=True)
             data_loss, _ = model(c_list, t_list)
             d_curr = model.d if self.inv_object == "vsandd" else None
-            reg = _compute_reg_loss(model.beta, d_curr, self.inv_object, smooth_weight=smooth_weight)
+            reg = _compute_reg_loss(model.beta, d_curr, self.inv_object, smooth_weight=smooth_weight, mono_weight=mono_weight)
             total_loss_vec = data_loss + reg
             total_loss = torch.mean(total_loss_vec)
 
@@ -741,7 +742,7 @@ def _grad_cal_inv_pro_stable(
             with torch.no_grad():
                 final_data_loss, _ = model(c_list, t_list)
                 final_d_curr = model.d if self.inv_object == "vsandd" else None
-                final_reg = _compute_reg_loss(model.beta, final_d_curr, self.inv_object, smooth_weight=smooth_weight)
+                final_reg = _compute_reg_loss(model.beta, final_d_curr, self.inv_object, smooth_weight=smooth_weight, mono_weight=mono_weight)
                 final_loss = (final_data_loss + final_reg).detach()
                 final_vs = model.beta.detach()
                 final_d = model.d.detach() if self.inv_object == "vsandd" else d_stab
@@ -869,6 +870,7 @@ def invert_subarrays_ad_batch(
     inv_object = str(_get_param(inv_para, "inv_object", "vs")).strip().lower()
     opt_name = str(_get_param(inv_para, "optimizer", "Adam")).strip()
     smooth_weight = float(_get_param(inv_para, "smooth_weight", 0.015))
+    mono_weight = float(_get_param(inv_para, "mono_weight", 0.02))
     det_scale = 1.0e5
 
     # Group by identical layer count (nearly always all subarrays fall in 1 group)
@@ -980,7 +982,8 @@ def invert_subarrays_ad_batch(
             F = _dltar_vector_fast(c_b, t_b, d_param, alpha_p, beta, rho_p, 2, -1, device=run_device, normalize=True)
             dloss = torch.mean(torch.log1p(det_scale * torch.abs(F)), dim=1)
             reg = _compute_reg_loss(
-                beta, d_param if inv_object == "vsandd" else None, inv_object, smooth_weight=smooth_weight
+                beta, d_param if inv_object == "vsandd" else None, inv_object,
+                smooth_weight=smooth_weight, mono_weight=mono_weight
             )
             total_vec = dloss + reg
             total = torch.mean(total_vec)
@@ -1015,7 +1018,8 @@ def invert_subarrays_ad_batch(
                 F = _dltar_vector_fast(c_b, t_b, d_param, alpha_p, beta, rho_p, 2, -1, device=run_device, normalize=True)
                 dloss = torch.mean(torch.log1p(det_scale * torch.abs(F)), dim=1)
                 reg = _compute_reg_loss(
-                    beta, d_param if inv_object == "vsandd" else None, inv_object, smooth_weight=smooth_weight
+                    beta, d_param if inv_object == "vsandd" else None, inv_object,
+                    smooth_weight=smooth_weight, mono_weight=mono_weight
                 )
                 final_loss = (dloss + reg).detach()
                 final_imp = torch.isfinite(final_loss) & (final_loss < best_loss)

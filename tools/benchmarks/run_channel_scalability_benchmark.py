@@ -1,7 +1,7 @@
 """Portable channel-scalability benchmark calling DISpy's native `corrs_cor`.
 
 Measures runtime, subarray/pair scaling, CPU-vs-GPU numerical consistency, and
-bounded peak GPU memory across channel counts using `dispy.utillis_new_gpu.corrs_cor`
+bounded peak PyTorch GPU memory allocation across channel counts using `dispy.utillis_new_gpu.corrs_cor`
 with automatic CPU fallback when CUDA is unavailable.
 """
 from __future__ import annotations
@@ -189,13 +189,14 @@ def main() -> None:
             "gpu_seconds": round(gpu_s, 4) if gpu_s is not None else None,
             "speedup": round(cpu_s / gpu_s, 2) if gpu_s else None,
             "peak_vram_mb": peak_vram_mb,
+            "peak_pytorch_alloc_mib": peak_vram_mb,
             "relative_rms_percent": rel_rms,
         }
         rows.append(row)
         print(
             f"Nc={n_ch:4d} | subarrays={len(sources):3d} | cpu={cpu_s:7.3f} s | "
             f"gpu={gpu_s if gpu_s is not None else float('nan'):7.3f} s | "
-            f"VRAM={peak_vram_mb} MiB | relRMS={rel_rms}%",
+            f"PyTorch alloc={peak_vram_mb} MiB | relRMS={rel_rms}%",
             flush=True,
         )
 

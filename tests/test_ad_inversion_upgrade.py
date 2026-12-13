@@ -256,6 +256,19 @@ class ADInversionUpgradeTests(unittest.TestCase):
         self.assertEqual(bad_done, [9])
         self.assertTrue(any("failed" in m.lower() for m in bad_msgs))
 
+    def test_reg_loss_respects_configurable_mono_weight(self):
+        from dispy.SDI import _compute_reg_loss
+
+        # Non-monotonic profile with a 0.10 km/s drop exceeds the 0.008 km/s allowance.
+        beta = torch.tensor([[0.40, 0.30, 0.50]], dtype=torch.float64)
+        reg_default = _compute_reg_loss(beta, smooth_weight=0.0)
+        reg_zero_mono = _compute_reg_loss(beta, smooth_weight=0.0, mono_weight=0.0)
+        reg_double_mono = _compute_reg_loss(beta, smooth_weight=0.0, mono_weight=0.04)
+
+        self.assertGreater(float(reg_default[0]), 0.0)
+        self.assertAlmostEqual(float(reg_zero_mono[0]), 0.0, places=12)
+        self.assertAlmostEqual(float(reg_double_mono[0]), 2.0 * float(reg_default[0]), places=12)
+
 
 if __name__ == "__main__":
     unittest.main()

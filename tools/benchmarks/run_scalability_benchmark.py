@@ -151,6 +151,7 @@ def _run_ccf_and_phaseshift(
                 "gpu_e2e_s": float(t_prep + t_gpu_corrs),
                 "speedup_e2e": float((t_prep + t_cpu_corrs) / max(t_prep + t_gpu_corrs, 1e-12)),
                 "peak_vram_alloc_mb": peak_vram_mb,
+                "peak_pytorch_alloc_mib": peak_vram_mb,
                 "ncf_max_abs_diff": max_abs,
                 "ncf_rel_l2_percent": rel_l2,
                 "phase_shift_gpu_s": float(t_ps_gpu),

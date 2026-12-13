@@ -51,7 +51,7 @@ python tools/benchmarks/run_stage_workflow_benchmark.py --data-file data/DISpy_D
 
 Outputs are saved to `output/benchmarks/stage_workflow/` (`stage_benchmark_results.csv` and `stage_benchmark_summary.json`).
 
-## 5. Multi-Channel Scalability & Bounded VRAM Sweep (`run_channel_scalability_benchmark.py`)
+## 5. Multi-Channel Scalability & Bounded PyTorch Allocation Sweep (`run_channel_scalability_benchmark.py`)
 
 Sweeps `dispy.utillis_new_gpu.corrs_cor` across increasing channel counts (`--channels 64 128 256 512`), reporting runtime, speedup, peak GPU allocation, and CPU-vs-GPU numerical consistency:
 

@@ -210,7 +210,7 @@ Portable stage-workflow (Figure 10 protocol) and channel-scalability benchmark s
 # Quick zero-download 5-stage benchmark (synthetic data, GPU with automatic CPU fallback):
 python tools/benchmarks/run_stage_workflow_benchmark.py --synthetic --channels 64 --duration-s 90 --max-offset 20 --shots 4
 
-# Channel scalability & bounded VRAM benchmark calling dispy.utillis_new_gpu.corrs_cor:
+# Channel scalability & bounded PyTorch GPU allocation benchmark calling dispy.utillis_new_gpu.corrs_cor:
 python tools/benchmarks/run_channel_scalability_benchmark.py --synthetic --channels 64 128 256 --duration-s 180
 ```
 
