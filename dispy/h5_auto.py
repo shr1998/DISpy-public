@@ -257,6 +257,18 @@ def find_data_struct(file_or_path, preferred=None):
             h5.close()
 
 
+_H5_SUFFIX_GLOB_RE = re.compile(r"\.(h5|hdf5)$", re.IGNORECASE)
+
+
+def _case_insensitive_h5_glob(pattern: str) -> str:
+    """Rewrite a trailing .h5/.hdf5 glob suffix into a case-insensitive glob class."""
+    def _repl(match: re.Match[str]) -> str:
+        ext = match.group(1).lower()
+        return ".[hH]5" if ext == "h5" else ".[hH][dD][fF]5"
+
+    return _H5_SUFFIX_GLOB_RE.sub(_repl, pattern)
+
+
 def resolve_h5_files(data_path, pattern=None):
     """Resolve a literal HDF5 file, a directory, or a filename pattern."""
     if not data_path:
@@ -271,7 +283,7 @@ def resolve_h5_files(data_path, pattern=None):
         candidates = [path]
     elif path.is_dir():
         rel_pat = clean_pattern.lstrip("/\\") or "*" if clean_pattern else "*"
-        candidates = path.glob(rel_pat)
+        candidates = path.glob(_case_insensitive_h5_glob(rel_pat))
     else:
         parent_dir = None
         for parent in path.parents:
@@ -281,13 +293,19 @@ def resolve_h5_files(data_path, pattern=None):
         if parent_dir is not None:
             rel_tail = path.relative_to(parent_dir).as_posix()
             if has_magic(rel_tail):
-                candidates = parent_dir.glob(rel_tail)
+                candidates = parent_dir.glob(_case_insensitive_h5_glob(rel_tail))
             elif has_magic(raw_path):
-                candidates = [Path(p) for p in sorted(glob_module_glob(raw_path, recursive=True))]
+                candidates = [
+                    Path(p)
+                    for p in sorted(glob_module_glob(_case_insensitive_h5_glob(raw_path), recursive=True))
+                ]
             else:
                 candidates = []
         elif has_magic(raw_path):
-            candidates = [Path(p) for p in sorted(glob_module_glob(raw_path, recursive=True))]
+            candidates = [
+                Path(p)
+                for p in sorted(glob_module_glob(_case_insensitive_h5_glob(raw_path), recursive=True))
+            ]
         else:
             candidates = []
     matches = sorted({str(p.resolve()) for p in candidates

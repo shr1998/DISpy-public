@@ -464,6 +464,31 @@ class H5RandomizedFuzzTests(unittest.TestCase):
             self.assertTrue(np.all(np.isfinite(ncf)))
             self.assertTrue((out_dir / "NCF" / "cc2.h5").is_file())
 
+    def test_case_insensitive_h5_glob_helper(self):
+        from dispy.h5_auto import _case_insensitive_h5_glob
+
+        self.assertEqual(_case_insensitive_h5_glob("./*.h5"), "./*.[hH]5")
+        self.assertEqual(_case_insensitive_h5_glob("*.H5"), "*.[hH]5")
+        self.assertEqual(_case_insensitive_h5_glob("**/*.hdf5"), "**/*.[hH][dD][fF]5")
+        self.assertEqual(_case_insensitive_h5_glob("rec_*.HDF5"), "rec_*.[hH][dD][fF]5")
+        self.assertEqual(_case_insensitive_h5_glob("*"), "*")
+        self.assertEqual(_case_insensitive_h5_glob("*.[hH]5"), "*.[hH]5")
+
+        # Verify resolver-level glob semantics (bracket character class + mixed suffix case)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("rec1.h5", "rec2.H5", "rec[12].h5", "other.HDF5"):
+                self._write_minimal_h5(root / name)
+            matched = resolve_h5_files(str(root), "rec[12].h5")
+            self.assertEqual(
+                matched,
+                sorted([str((root / "rec1.h5").resolve()), str((root / "rec2.H5").resolve())]),
+            )
+            self.assertEqual(
+                resolve_h5_files(str(root), "*.hdf5"),
+                [str((root / "other.HDF5").resolve())],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
