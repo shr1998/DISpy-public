@@ -57,14 +57,14 @@ you may still need the Toolkit for the CuPy and Numba paths used by DISpy.
 
 ## Get the reproducibility version
 
-In PowerShell, clone the tested branch and enter the repository:
+In PowerShell, clone the repository (`main` branch) and enter it:
 
 ```powershell
-git clone --branch srl-reproducibility https://github.com/shr1998/DISpy-public.git
+git clone https://github.com/shr1998/DISpy-public.git
 cd DISpy-public
 ```
 
-Alternatively, select `srl-reproducibility` on the GitHub branch menu and
+Alternatively, on the default `main` branch on GitHub,
 use **Code > Download ZIP**. Extract it and open PowerShell in the folder
 containing `main.py`.
 

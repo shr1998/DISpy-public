@@ -34,11 +34,11 @@ For **CPU-only** (no NVIDIA GPU / no CUDA) or **Linux x64** setups, use the vali
 
 #### Option A: One-command Windows venv installer (CUDA 12.8 GPU)
 
-[Download and extract the release branch ZIP](https://github.com/shr1998/DISpy-public/archive/refs/heads/srl-reproducibility.zip)
+[Download and extract the main branch ZIP](https://github.com/shr1998/DISpy-public/archive/refs/heads/main.zip)
 or clone it with Git:
 
 ```powershell
-git clone --branch srl-reproducibility https://github.com/shr1998/DISpy-public.git
+git clone https://github.com/shr1998/DISpy-public.git
 cd DISpy-public
 ```
 
@@ -122,7 +122,7 @@ For CUDA 12.x GPU acceleration, verify that an NVIDIA driver (`>=525.60`) is ins
 ### 2. Clone and install Python dependencies
 
 ```bash
-git clone --branch srl-reproducibility https://github.com/shr1998/DISpy-public.git
+git clone https://github.com/shr1998/DISpy-public.git
 cd DISpy-public
 ```
 
