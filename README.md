@@ -329,4 +329,4 @@ pyi_dist/DISpy/
 
 DISpy source code is available under the MIT License, except for third-party
 material identified in source headers and `THIRD_PARTY_NOTICES.md`. See
-`LICENSE` for details.
+[LICENSE](LICENSE) for details.
