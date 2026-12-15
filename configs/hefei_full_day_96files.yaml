@@ -2,7 +2,7 @@
 # Place the 96 downloaded DISpy_DAS_20220325_*.h5 files inside ./data/full_day_15min/.
 cc:
   datatype: H5
-  data_path: ./data/full_day_15min
+  data_path: ../data/full_day_15min
   files_jug: mul
   shape: DISpy_DAS_20220325_*.h5
   cc_len: 30              # s per correlation window
@@ -10,8 +10,8 @@ cc:
   c_range: 120            # channel intervals (240 m aperture at dr=2 m)
   dr: 2.0                 # m between channels
   step: 10                # channels between source positions (20 m)
-  outputdir: ./output/hefei-full-day
-  example_path: ./data/full_day_15min/DISpy_DAS_20220325_0000_0015.h5
+  outputdir: ../output/hefei-full-day
+  example_path: ../data/full_day_15min/DISpy_DAS_20220325_0000_0015.h5
   time_step: 30           # s between correlation windows
   smooth_N: 10            # FFT bins for spectral smoothing
   freqmin: 2.0            # Hz
@@ -25,7 +25,7 @@ cc:
   samplerate: 100         # Hz, input waveform rate
   samplerate_in_use: 100  # Hz, processing rate
   whole_array: false
-  files_num: 96
+  files_num: 4            # 4 x 15-min files (1 h) per batch to bound GPU memory
   time_range: 15          # s, one-sided lag
   STA: false
 

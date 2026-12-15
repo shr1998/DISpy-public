@@ -244,7 +244,7 @@ The default output directory, `output/hefei-public-15min/`, contains:
 | --- | --- |
 | `report.json` | Input, cross-correlation and phase shift pass; `overall` is `pass`. |
 | `NCF/cc2.h5` | Reopened NCF with shape `(1, 121, 3000)`: source, offset, lag sample. |
-| `phase_shift.npz` | Energy with shape `(1, 130, 571)`, plus velocity and frequency axes. |
+| `phase_shift.npz` | Energy with shape `(1, 131, 571)`, plus velocity and frequency axes. |
 | `phase_shift.png` | A preview of the computed dispersion image. |
 
 No U-Net checkpoint, proprietary source, or original 200 Hz waveform is

@@ -489,6 +489,30 @@ class H5RandomizedFuzzTests(unittest.TestCase):
                 [str((root / "other.HDF5").resolve())],
             )
 
+    def test_repo_yaml_presets_resolve_to_repo_data_dir(self):
+        import yaml
+        from dispy.h5_auto import resolve_h5_config_paths
+
+        repo_root = Path(__file__).resolve().parents[1]
+        expected_data_root = (repo_root / "data").resolve()
+        presets = [
+            "example.yaml",
+            "configs/hefei_24subarrays_ad.yaml",
+            "configs/hefei_24subarrays_ls.yaml",
+            "configs/hefei_full_day_96files.yaml",
+            "configs/manual/hefei_public_15min.yaml",
+        ]
+        for rel in presets:
+            cfg_path = repo_root / rel
+            cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+            cc = cfg["cc"]
+            resolve_h5_config_paths(cc, cfg_path)
+            resolved = Path(cc["data_path"]).resolve()
+            self.assertEqual(resolved.parents[0] if resolved.name == "full_day_15min" else resolved.parent, expected_data_root, rel)
+
+        full_day = yaml.safe_load((repo_root / "configs/hefei_full_day_96files.yaml").read_text(encoding="utf-8"))
+        self.assertLessEqual(full_day["cc"]["files_num"], 4)
+
 
 if __name__ == "__main__":
     unittest.main()

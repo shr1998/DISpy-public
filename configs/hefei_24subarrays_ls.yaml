@@ -4,7 +4,7 @@
 #   - Precomputed 28-subarray NCF (Mendeley Data v2): ./data/DISpy_NCF_28x121x3000.h5
 cc:
   datatype: H5
-  data_path: ./data/DISpy_DAS_20220325_0000_0015.h5
+  data_path: ../data/DISpy_DAS_20220325_0000_0015.h5
   files_jug: single
   shape: DISpy_DAS_20220325_*.h5
   cc_len: 30
@@ -12,8 +12,8 @@ cc:
   c_range: 120
   dr: 2.0
   step: 10
-  outputdir: ./output/hefei-24subarrays-ls
-  example_path: ./data/DISpy_DAS_20220325_0000_0015.h5
+  outputdir: ../output/hefei-24subarrays-ls
+  example_path: ../data/DISpy_DAS_20220325_0000_0015.h5
   time_step: 30
   smooth_N: 10
   freqmin: 2.0

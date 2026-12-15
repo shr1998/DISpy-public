@@ -104,11 +104,16 @@ def main():
         disp_cal.cal(disp, ncf, lambda _: None, images.append, lambda _: None)
         require(len(images) == 1, "No phase-shift result was returned.")
         energy, extent = images[0]
-        require(energy.shape == (1, 130, 571) and np.isfinite(energy).all() and np.ptp(energy) > 0,
+        # The v1.0.0 phase-shift grid includes both velocity bounds for this preset.
+        n_vel = 1 + round((disp["vmax"] - disp["vmin"]) / disp["dv"])
+        require(energy.shape == (1, n_vel, 571) and np.isfinite(energy).all() and np.ptp(energy) > 0,
                 f"Invalid phase-shift energy array: {energy.shape}")
-        f0, f1, _, _ = extent
+        f0, f1, v0, v1 = extent
+        np.testing.assert_allclose([f0, f1, v0, v1],
+                                   [disp["fmin"], disp["fmax"], disp["vmin"], disp["vmax"]])
         frequencies = np.linspace(f0, f1, energy.shape[-1])
-        velocities = np.arange(disp["vmax"], disp["vmin"], -disp["dv"])[::-1]
+        velocities = np.linspace(v0, v1, energy.shape[-2])
+        np.testing.assert_allclose(np.diff(velocities), disp["dv"])
         np.savez_compressed(output / "phase_shift.npz", energy=energy, frequency_hz=frequencies,
                             phase_velocity_mps=velocities)
         fig = Figure(figsize=(7.5, 4.5), layout="constrained")
