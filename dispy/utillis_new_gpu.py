@@ -752,10 +752,15 @@ def cut_cal_data(params, callback_func, callback_plotdata, callback_str, callbac
             time_samples = f[data_struct].shape[0]
             channel_bounds = _h5_channel_bounds(f[data_struct])
             params_temp = read_data(f, data_struct, para=True, data_temp=False)
-        params['samplerate'] = validate_h5_sampling(params, params_temp, time_samples)
-        params['dr'] = validate_h5_spacing(params, params_temp)
         raw_time_len = params.get('time_len')
-        if raw_time_len is None or (isinstance(raw_time_len, str) and not raw_time_len.strip()):
+        has_configured_time_len = raw_time_len is not None and not (
+            isinstance(raw_time_len, str) and not raw_time_len.strip()
+        )
+        params['samplerate'] = validate_h5_sampling(
+            params, params_temp, time_samples, allow_short=has_configured_time_len
+        )
+        params['dr'] = validate_h5_spacing(params, params_temp)
+        if not has_configured_time_len:
             raw_time_len = params_temp.get('time_len', 0)
         params['time_len'] = float(raw_time_len)
         if not np.isfinite(params['time_len']) or params['time_len'] <= 0:
@@ -869,15 +874,17 @@ def cut_cal_data(params, callback_func, callback_plotdata, callback_str, callbac
     # numfiles = free_size / (2 * memeo_need_single)
     # if numfiles >= len(file_list):
     # numfiles = len(file_list)
-    samples_per_file = (
-        round(params['time_len'] * params['samplerate_in_use']) if is_h5
-        else round(params['time_len']) * int(params['samplerate_in_use'])
-    )
+    if is_h5:
+        expected_h5_samples = round(params['time_len'] * params['samplerate'])
+        samples_per_file = (
+            (expected_h5_samples + decimation_h5 - 1) // decimation_h5
+            if decimation_h5 > 1 else expected_h5_samples
+        )
+    else:
+        samples_per_file = round(params['time_len']) * int(params['samplerate_in_use'])
     # max_files = int(free_size / (num_sta * samples_per_file * 4 / (1024 ** 2))) // 2  # 安全系数
     max_files = max(1, int(params.get('files_num', 60)))
     num_files = min(len(file_list), max_files)
-    if is_h5:
-        data_all = np.zeros((num_sta, num_files, samples_per_file), dtype=np.float32)
     max_threads = os.cpu_count()  #
 
     batch_size = max_files
@@ -899,6 +906,8 @@ def cut_cal_data(params, callback_func, callback_plotdata, callback_str, callbac
         print(il)
         callback_func(int(round(batch_start)))
         if is_h5:
+            batch_files = file_list[il:il + batch_size]
+            data_all = np.zeros((num_sta, len(batch_files), samples_per_file), dtype=np.float32)
 
             def process_single_file(file_t, num):
                 if not stop_flag():
@@ -911,15 +920,17 @@ def cut_cal_data(params, callback_func, callback_plotdata, callback_str, callbac
                     dataset = f[data_struct]
                     metadata = read_data(f, data_struct, para=True, data_temp=False)
                     try:
-                        validate_h5_sampling(h5_input, metadata, dataset.shape[0])
+                        validate_h5_sampling(h5_input, metadata, dataset.shape[0], allow_short=True)
                         validate_h5_spacing(h5_input, metadata)
                         if _h5_channel_bounds(dataset) != channel_bounds:
                             raise ValueError("Channel numbering or channel count differs across HDF5 files.")
                         expected = round(h5_input['time_len'] * h5_input['samplerate'])
-                        if dataset.shape[0] != expected:
+                        if dataset.shape[0] <= 0:
+                            raise ValueError("HDF5 waveform dataset contains no time samples.")
+                        if dataset.shape[0] > expected:
                             raise ValueError(
-                                f"Fixed-length correlation expects {expected} time samples, "
-                                f"found {dataset.shape[0]}; check for gaps or partial files."
+                                f"Fixed-length correlation expects at most {expected} time samples, "
+                                f"found {dataset.shape[0]}; check file duration or sampling rate."
                             )
                     except ValueError as exc:
                         raise ValueError(f"{file_t}: {exc}") from exc
@@ -929,6 +940,13 @@ def cut_cal_data(params, callback_func, callback_plotdata, callback_str, callbac
                                 callback_str(f"{file_t}: {value}")
                     data = dataset[:, read_b_ch:read_e_ch]
                     data = np.array(data).transpose()
+                    if data.shape[1] < expected:
+                        pad_len = expected - data.shape[1]
+                        data = np.pad(data, ((0, 0), (0, pad_len)), mode='constant', constant_values=0)
+                        callback_str(
+                            f"{file_t}: zero-padded {pad_len} missing time samples "
+                            f"({dataset.shape[0]} -> {expected})."
+                        )
                     # 向量化滤波和下采样
                     if decimation_h5 > 1:
                         # data = signal.filtfilt(b, a, data, axis=1)
@@ -943,7 +961,7 @@ def cut_cal_data(params, callback_func, callback_plotdata, callback_str, callbac
 
             with ThreadPoolExecutor(max_workers=max_threads) as executor:
                 futures = [executor.submit(process_single_file, file, ibch)
-                           for ibch, file in enumerate(file_list[il:il + batch_size])]
+                           for ibch, file in enumerate(batch_files)]
                 for future in tqdm(as_completed(futures), total=len(futures), desc="Processing files"):
                     future.result()
         elif params['datatype'] == 'tdms' or params['datatype'] == 'TDMS':
@@ -1058,17 +1076,21 @@ def cut_cal_data(params, callback_func, callback_plotdata, callback_str, callbac
         #     if len_sta == 0:
         #         break
         callback_func(int(round(loaded_progress)))
-        if round(single_time_len) != cc_len:
+        if data_all.shape[-1] != int(round(cc_len * params['samplerate'])):
             step = params['time_step']
             data_all_t = data_all.reshape(data_all.shape[0], -1)
 
             sps = params['samplerate']
-            npts = int(cc_len * sps)
-            step_samples = int(step * sps)  # 步长对应的样本数
+            npts = int(round(cc_len * sps))
+            step_samples = int(round(step * sps))  # 步长对应的样本数
 
             num_segments = (data_all_t.shape[1] - npts) // step_samples + 1
             # 预分配内存
-            if data_all.shape[1] < params['samplerate'] * time_len:
+            if (
+                data_all_t.shape[1] < npts
+                or num_segments <= 0
+                or data_all.shape[1] < params['samplerate'] * time_len
+            ):
                 print("ERROR! Data array is short than theoretical values!")
                 gc.collect()
                 _free_gpu_pool()

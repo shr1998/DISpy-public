@@ -513,6 +513,130 @@ class H5RandomizedFuzzTests(unittest.TestCase):
         full_day = yaml.safe_load((repo_root / "configs/hefei_full_day_96files.yaml").read_text(encoding="utf-8"))
         self.assertLessEqual(full_day["cc"]["files_num"], 4)
 
+    def test_validate_h5_sampling_allow_short(self):
+        metadata = {"samplerate": 200.0, "time_len": 60.0}
+        self.assertEqual(validate_h5_sampling({}, metadata, 9000, allow_short=True), 200.0)
+        self.assertEqual(
+            validate_h5_sampling({"time_len": 4}, {"samplerate": 100.0, "time_len": 3.99}, 400, allow_short=True),
+            100.0,
+        )
+        with self.assertRaises(ValueError):
+            validate_h5_sampling({}, metadata, 0, allow_short=True)
+        with self.assertRaises(ValueError):
+            validate_h5_sampling({"time_len": 60.0}, metadata, 12001, allow_short=True)
+        with self.assertRaises(ValueError):
+            validate_h5_sampling({}, metadata, 12500, allow_short=True)
+        with self.assertRaises(ValueError):
+            validate_h5_sampling({"samplerate": 500e6}, metadata, 9000, allow_short=True)
+
+    def test_cut_cal_data_zero_pads_short_h5_and_rejects_oversized_h5(self):
+        rng = np.random.default_rng(self.SEED + 4)
+        for fs, working_rate, short_idx in [
+            (100.0, "", 1),
+            (200.0, 100.0, 1),
+            (100.0, "", 0),
+        ]:
+            with self.subTest(fs=fs, working_rate=working_rate, short_idx=short_idx), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                data_dir = root / "h5_short"
+                out_dir = root / "out_ncf"
+                data_dir.mkdir(parents=True)
+                out_dir.mkdir(parents=True)
+
+                duration = 4.0
+                nt = int(round(fs * duration))
+                nt_short = int(round(0.75 * nt))
+                nch = 8
+
+                lengths = [nt, nt]
+                lengths[short_idx] = nt_short
+                for idx, n_samples in enumerate(lengths):
+                    with h5py.File(data_dir / f"rec_{idx:02d}.h5", "w") as handle:
+                        wf_data = rng.standard_normal((n_samples, nch)).astype(np.float32)
+                        if idx == short_idx:
+                            wf_data[:] = 3.5
+                        wf = handle.create_dataset("Acquisition/Raw/RawData", data=wf_data)
+                        wf.attrs["SamplingFrequency"] = fs
+                        wf.attrs["SpatialSamplingInterval"] = 2.0
+                        if idx == 0:
+                            wf.attrs["StartTime"] = "2022-03-25T00:00:00Z"
+                            end_sec = 3 if short_idx == 0 else 4
+                            wf.attrs["EndTime"] = f"2022-03-25T00:00:0{end_sec}Z"
+
+                def make_params():
+                    return {
+                        "datatype": "H5",
+                        "data_path": str(data_dir),
+                        "files_jug": "mul",
+                        "shape": "*.h5",
+                        "outputdir": str(out_dir),
+                        "samplerate": None,
+                        "samplerate_in_use": working_rate,
+                        "time_len": duration,
+                        "dr": None,
+                        "delta": 1.0 / (working_rate or fs),
+                        "cc_len": 2,
+                        "time_step": 2,
+                        "time_range": 1,
+                        "step": 2,
+                        "c_range": 4,
+                        "freqmin": 2.0,
+                        "freqmax": 20.0,
+                        "freq_norm": "rma",
+                        "smooth_N": 3,
+                        "substack": True,
+                        "whole_array": False,
+                        "meta_flag": False,
+                        "files_num": 2,
+                        "STA": False,
+                    }
+
+                messages = []
+                captured_data_all = []
+                import dispy.utillis_new_gpu as ung
+                orig_allstd = ung.allstd_global
+
+                def spy_allstd(arr):
+                    captured_data_all.append(arr.copy())
+                    return orig_allstd(arr)
+
+                with patch("dispy.utillis_new_gpu.get_memory", return_value=512), patch(
+                    "dispy.utillis_new_gpu.allstd_global", side_effect=spy_allstd
+                ):
+                    ncf = cut_cal_data(make_params(), Mock(), Mock(), messages.append, Mock(), Mock(), lambda: True)
+
+                self.assertEqual(ncf.ndim, 3)
+                self.assertTrue(np.all(np.isfinite(ncf)))
+                self.assertTrue(
+                    any("zero-padded" in msg for msg in messages),
+                    f"Expected zero-padded log message, got {messages}",
+                )
+                self.assertEqual(len(captured_data_all), 1)
+                raw_batch = captured_data_all[0]
+                eff_rate = float(working_rate or fs)
+                expected_eff_samples = int(round(duration * eff_rate))
+                short_eff_samples = int(round(0.75 * expected_eff_samples))
+                tail_seg = raw_batch[:, short_idx * 2 + 1, :]
+                if not working_rate:
+                    self.assertTrue(np.all(tail_seg[:, : short_eff_samples - expected_eff_samples // 2] == 3.5))
+                    self.assertTrue(np.all(tail_seg[:, short_eff_samples - expected_eff_samples // 2 :] == 0.0))
+                else:
+                    self.assertGreater(float(np.mean(tail_seg[:, :10])), 3.0)
+                    self.assertLess(float(np.max(np.abs(tail_seg[:, -20:]))), 1e-2)
+
+                with h5py.File(data_dir / "rec_01.h5", "w") as handle:
+                    wf = handle.create_dataset(
+                        "Acquisition/Raw/RawData",
+                        data=rng.standard_normal((nt + 10, nch)).astype(np.float32),
+                    )
+                    wf.attrs["SamplingFrequency"] = fs
+                    wf.attrs["SpatialSamplingInterval"] = 2.0
+
+                with patch("dispy.utillis_new_gpu.get_memory", return_value=512), self.assertRaises(ValueError) as ctx:
+                    cut_cal_data(make_params(), Mock(), Mock(), Mock(), Mock(), Mock(), lambda: True)
+                self.assertIn("rec_01.h5", str(ctx.exception))
+                self.assertIn("waveform samples", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

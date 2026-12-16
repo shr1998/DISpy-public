@@ -380,7 +380,7 @@ def _resolve_attribute(attrs, data_struct, field, parse, units=()):
     return value, key, "ignored invalid candidates" if len(valid) != len(candidates) else None
 
 
-def validate_h5_sampling(params, metadata, time_samples):
+def validate_h5_sampling(params, metadata, time_samples, allow_short=False):
     """Validate the configured rate before allocating processing buffers."""
     try:
         raw_rate = _first_configured(params.get("samplerate"), metadata.get("samplerate"))
@@ -389,16 +389,24 @@ def validate_h5_sampling(params, metadata, time_samples):
         raise ValueError(metadata.get("samplerate_warning", "Specify samplerate in Hz.")) from None
     if not np.isfinite(rate) or rate <= 0:
         raise ValueError("samplerate must be a positive finite value in Hz.")
+    if allow_short and time_samples <= 0:
+        raise ValueError("HDF5 waveform dataset contains no time samples.")
     observed = metadata.get("samplerate")
     if observed is not None and not np.isclose(rate, observed, rtol=1e-6, atol=0):
         raise ValueError(f"Configured samplerate {rate:g} Hz disagrees with HDF5 metadata {observed:g} Hz.")
-    for duration in (params.get("time_len"), metadata.get("time_len")):
+    for is_configured, duration in ((True, params.get("time_len")), (False, metadata.get("time_len"))):
         if duration is None or (isinstance(duration, str) and not duration.strip()):
             continue
         seconds = _quantity(duration, "", {"s": 1}, "s", (1e-9, float("inf")))
         if seconds is None or not np.isfinite(seconds):
             raise ValueError("time_len must be a positive finite value in seconds.")
-        if not _matches_sample_count(rate, seconds, time_samples):
+        expected = rate * seconds
+        if allow_short:
+            upper = round(expected) if is_configured else expected + max(1, expected * 0.01)
+            valid = 0 < time_samples <= upper
+        else:
+            valid = _matches_sample_count(rate, seconds, time_samples)
+        if not valid:
             raise ValueError(
                 f"samplerate {rate:g} Hz and duration {duration} s do not match "
                 f"the {time_samples} waveform samples in the HDF5 file."
