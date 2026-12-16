@@ -376,7 +376,7 @@ class TestGuiPickAndInvFixes(unittest.TestCase):
         d = np.full(10, 0.0085, dtype=np.float64)
         vs = np.linspace(0.22, 0.78, 10)
         vp = vs * 1.73
-        rho = 0.54 * vp + 0.25
+        rho = 1.74 * np.power(np.maximum(vp, 1e-4), 0.25)
 
         t0 = time.perf_counter()
         for t_grid in (t_asc, t_desc):
@@ -467,7 +467,7 @@ class TestGuiPickAndInvFixes(unittest.TestCase):
             thk = np.full(5, 0.0085, dtype=float)
             vs = np.array([0.22, 0.30, 0.40, 0.52, 0.68], dtype=float)
             vp = vs * 1.73
-            rho = 0.54 * vp + 0.25
+            rho = 1.74 * np.power(np.maximum(vp, 1e-4), 0.25)
             vel_model[2] = np.vstack((thk, vp, vs, rho))
             win.vel_model = vel_model
 
@@ -510,7 +510,7 @@ class TestGuiPickAndInvFixes(unittest.TestCase):
         thk = np.full(10, 0.0085, dtype=float)
         vs = np.linspace(0.22, 0.78, 10)
         vp = vs * 1.73
-        rho = 0.54 * vp + 0.25
+        rho = 1.74 * np.power(np.maximum(vp, 1e-4), 0.25)
 
         t0 = time.perf_counter()
         k_d = fp._srfker96_local("thickness", thk, vp, vs, rho, period=0.125, mode=0)
@@ -671,7 +671,7 @@ class TestGuiPickAndInvFixes(unittest.TestCase):
         thickness = np.array([0.005, 0.005, 0.005, 0.006, 0.009, 0.015], dtype=float)
         vs = np.array([0.40, 0.24, 0.24, 0.38, 0.55, 0.72], dtype=float)
         vp = vs * 1.73
-        rho = 0.54 * vp + 0.25
+        rho = 1.74 * np.power(np.maximum(vp, 1e-4), 0.25)
         periods = 1.0 / np.linspace(5.0, 24.0, 12)
 
         c_m0 = surf96(periods, thickness, vp, vs, rho, mode=0, itype=0, ifunc=2)
@@ -687,7 +687,7 @@ class TestGuiPickAndInvFixes(unittest.TestCase):
         d_lvl = np.array([0.005, 0.006, 0.008, 0.012], dtype=float)
         vs_lvl = np.array([0.36, 0.24, 0.42, 0.60], dtype=float)
         vp_lvl = vs_lvl * 1.73
-        rho_lvl = 0.54 * vp_lvl + 0.25
+        rho_lvl = 1.74 * np.power(np.maximum(vp_lvl, 1e-4), 0.25)
         periods = 1.0 / np.linspace(5.0, 22.0, 10)
         c_obs = surf96(periods, d_lvl, vp_lvl, vs_lvl, rho_lvl, mode=0, itype=0, ifunc=2)
 

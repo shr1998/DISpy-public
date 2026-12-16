@@ -171,7 +171,7 @@ def _verify_candidates_surf96(
             rho_k = 1.6612 * vp_k - 0.4721 * vp_k ** 2 + 0.0671 * vp_k ** 3 - 0.0043 * vp_k ** 4 + 0.000106 * vp_k ** 5
         else:
             vp_k = 1.73 * vs_k
-            rho_k = 0.54 * vp_k + 0.25
+            rho_k = 1.74 * np.power(np.maximum(vp_k, 1e-4), 0.25)
         try:
             c_pred = surf96(
                 t_sorted,

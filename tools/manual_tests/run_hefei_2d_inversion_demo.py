@@ -45,7 +45,7 @@ def _eval_fundamental_rmse(raw_curves: list[tuple[str, np.ndarray, np.ndarray]],
         inv_order = np.argsort(order)
         vs_kms = np.ascontiguousarray(vs_all_mps[i] / 1000.0, dtype=np.float64)
         vp_kms = np.ascontiguousarray(1.73 * vs_kms, dtype=np.float64)
-        rho = np.ascontiguousarray(0.54 * vp_kms + 0.25, dtype=np.float64)
+        rho = np.ascontiguousarray(1.74 * np.power(np.maximum(vp_kms, 1e-4), 0.25), dtype=np.float64)
         c_pred = np.asarray(surf96(period[order], h_arr, vp_kms, vs_kms, rho, mode=0, itype=0), dtype=np.float64)[inv_order] * 1000.0
         rmses[i] = float(np.sqrt(np.mean((c_pred - c_obs) ** 2)))
     return rmses

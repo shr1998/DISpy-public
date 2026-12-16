@@ -3691,7 +3691,7 @@ class inv_Window(QMainWindow, inv_w):
                 self.rho = 1.6612 * self.alpha - 0.4721 * self.alpha ** 2 + 0.0671 * self.alpha ** 3 - 0.0043 * self.alpha ** 4 + 0.000106 * self.alpha ** 5
             else:
                 self.alpha = self.beta * 1.73
-                self.rho = 0.54 * self.alpha + 0.25
+                self.rho = 1.74 * np.power(np.maximum(self.alpha, 1e-4), 0.25)
             req_dev = str(params.get("device", "cuda")).strip().lower()
             use_dev = torch.device("cuda" if (req_dev != "cpu" and torch.cuda.is_available()) else "cpu")
             F = _surf96_vector_gpu.dltar_vector(c_list, t_list, d_vec, self.alpha, self.beta, self.rho, 2,
@@ -3737,7 +3737,7 @@ class inv_Window(QMainWindow, inv_w):
                 self.rho = 1.6612 * self.alpha - 0.4721 * self.alpha ** 2 + 0.0671 * self.alpha ** 3 - 0.0043 * self.alpha ** 4 + 0.000106 * self.alpha ** 5
             else:
                 self.alpha = self.beta * 1.73
-                self.rho = 0.54 * self.alpha + 0.25
+                self.rho = 1.74 * np.power(np.maximum(self.alpha, 1e-4), 0.25)
             modes = split_dispersion_modes_2xn(self.plot_loc, max_modes=params.get('max_mode', 3))
             c_all = []
             _warmup_surf96_safe()
@@ -3860,7 +3860,7 @@ class inv_Window(QMainWindow, inv_w):
             self.rho4call = 1.6612 * self.alpha4call - 0.4721 * self.alpha4call ** 2 + 0.0671 * self.alpha4call ** 3 - 0.0043 * self.alpha4call ** 4 + 0.000106 * self.alpha4call ** 5
         else:
             self.alpha4call = self.beta4call * 1.73
-            self.rho4call = 0.54 * self.alpha4call + 0.25
+            self.rho4call = 1.74 * np.power(np.maximum(self.alpha4call, 1e-4), 0.25)
         self.d4call = np.broadcast_to(d_vec, self.beta4call.shape).copy()
         try:
             velocity_model2call = np.stack((self.d4call, self.alpha4call, self.beta4call, self.rho4call)).transpose(1, 0, 2)

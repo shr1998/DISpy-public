@@ -356,7 +356,7 @@ def _forward_vsandd(vs_model, thickness_model, period_dict):
     H = np.maximum(np.asarray(thickness_model, dtype=float), 1.0e-4)
     Vs = np.asarray(vs_model, dtype=float)
     Vp = Vs * 1.73
-    rho = 0.54 * Vp + 0.25
+    rho = 1.74 * np.power(np.maximum(Vp, 1e-4), 0.25)
     result = {}
     for mode_id, T in period_dict.items():
         T_arr = np.asarray(T, dtype=float)
@@ -673,7 +673,7 @@ def _warmup_surf96_safe():
         d = np.array([0.005, 0.01, 0.02, 0.05], dtype=np.float64)
         vs = np.array([0.22, 0.35, 0.55, 0.85], dtype=np.float64)
         vp = vs * 1.73
-        rho = 0.54 * vp + 0.25
+        rho = 1.74 * np.power(np.maximum(vp, 1e-4), 0.25)
         for mode_id in (0, 1):
             try:
                 surf96(t, d, vp, vs, rho, mode=mode_id, itype=0)
@@ -714,7 +714,7 @@ def forward(model_params, nd,period_dict):
 
     # auto compute Vp and density
     Vp = Vs * 1.73
-    rho = (0.54 * Vp + 0.25)
+    rho = 1.74 * np.power(np.maximum(Vp, 1e-4), 0.25)
     # 閫愰樁璁＄畻鐩搁€熷害
     result = {}
 

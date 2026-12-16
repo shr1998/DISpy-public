@@ -17,14 +17,17 @@ ifunc_list = {
 
 
 def compute_vp_rho(beta, initial_method="Brocher"):
-    """Compute Vp and density from Vs (km/s) using Brocher (2005) or near-surface relation."""
+    """Compute Vp and density from Vs (km/s) using Brocher (2005) or near-surface Gardner (1974) relation."""
     method = str(initial_method or "").strip().lower()
     if method == "brocher":
         alpha = 0.9409 + 2.0947 * beta - 0.8206 * beta ** 2 + 0.2683 * beta ** 3 - 0.0251 * beta ** 4
         rho = 1.6612 * alpha - 0.4721 * alpha ** 2 + 0.0671 * alpha ** 3 - 0.0043 * alpha ** 4 + 0.000106 * alpha ** 5
     else:
         alpha = 1.73 * beta
-        rho = 0.54 * alpha + 0.25
+        if torch.is_tensor(alpha):
+            rho = 1.74 * torch.pow(torch.clamp(alpha, min=1e-4), 0.25)
+        else:
+            rho = 1.74 * np.power(np.maximum(alpha, 1e-4), 0.25)
     return alpha, rho
 
 

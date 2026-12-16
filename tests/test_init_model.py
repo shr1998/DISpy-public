@@ -114,7 +114,7 @@ class InitModelBoundsTests(unittest.TestCase):
         h_km = np.full(4, 0.01, dtype=np.float64)
         vs_kms = np.array([0.22, 0.30, 0.42, 0.58], dtype=np.float64)
         vp_kms = 1.73 * vs_kms
-        rho = 0.54 * vp_kms + 0.25
+        rho = 1.74 * np.power(np.maximum(vp_kms, 1e-4), 0.25)
         freqs = np.linspace(4.0, 15.0, 8, dtype=np.float64)
         t_s = 1.0 / freqs
         ord_t = np.argsort(t_s)
@@ -165,7 +165,7 @@ class InitModelBoundsTests(unittest.TestCase):
         # Strictly increasing (no mono_weight penalty) with nonzero second-difference curvature
         vs_curved = np.array([0.20, 0.34, 0.36, 0.56], dtype=float)
         vp_mod = vs_curved * 1.73
-        rho_mod = 0.54 * vp_mod + 0.25
+        rho_mod = 1.74 * np.power(np.maximum(vp_mod, 1e-4), 0.25)
         periods = 1.0 / np.linspace(5.0, 22.0, 10)
         c_obs = surf96(periods, d_mod, vp_mod, vs_curved, rho_mod, mode=0, itype=0, ifunc=2)
 
@@ -257,7 +257,7 @@ class InitModelBoundsTests(unittest.TestCase):
         periods = np.sort(1.0 / f_obs)
         vs_km = np.array([0.24, 0.48], dtype=float)
         vp_km = 1.73 * vs_km
-        rho = 0.54 * vp_km + 0.25
+        rho = 1.74 * np.power(np.maximum(vp_km, 1e-4), 0.25)
         h_true = np.array([0.008, 0.0], dtype=float)
         h_wrong = np.array([0.022, 0.0], dtype=float)
         c_obs_mps = surf96(periods, h_true, vp_km, vs_km, rho, mode=0, itype=0)

@@ -20,7 +20,7 @@ def _synthetic_dispersion_model():
     h_km = np.full(6, 0.008, dtype=np.float64)
     vs_kms = np.array([0.22, 0.28, 0.36, 0.48, 0.62, 0.78], dtype=np.float64)
     vp_kms = 1.73 * vs_kms
-    rho = 0.54 * vp_kms + 0.25
+    rho = 1.74 * np.power(np.maximum(vp_kms, 1e-4), 0.25)
     freqs = np.linspace(3.5, 16.0, 14, dtype=np.float64)
     t_s = 1.0 / freqs
     ord_t = np.argsort(t_s)
@@ -61,7 +61,7 @@ class ADInversionUpgradeTests(unittest.TestCase):
         # Exact equality c == Vs[1] and c == Vp[1] must yield finite output and finite autograd grads
         beta = torch.nn.Parameter(torch.tensor(vs_kms, dtype=torch.float32)[None, :])
         alpha = 1.73 * beta
-        rho_t = 0.54 * alpha + 0.25
+        rho_t = 1.74 * torch.pow(torch.clamp(alpha, min=1e-4), 0.25)
         c_sing = torch.tensor([vs_kms[1], vp_kms[1], c_kms[4]], dtype=torch.float32)[None, :]
         t_sing = torch.tensor([0.1, 0.1, 0.15], dtype=torch.float32)[None, :]
         F_sing = dltar4_vector(
